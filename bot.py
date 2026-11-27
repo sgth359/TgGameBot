@@ -13,7 +13,8 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import asyncpg
+import libsql_client
+from contextlib import asynccontextmanager
 import httpx
 from aiohttp import web
 from telegram import ChatPermissions, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -37,7 +38,8 @@ log = logging.getLogger("games-bot")
 TOKEN = os.environ["BOT_TOKEN"]
 PORT = int(os.environ.get("PORT", "10000"))
 SELF_URL = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("SELF_URL")
-DATABASE_URL = os.environ.get("DATABASE_URL")  # строка подключения Neon
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("TURSO_DATABASE_URL")
+TURSO_AUTH_TOKEN = (os.environ.get("TURSO_AUTH_TOKEN") or os.environ.get("TURSO_TOKEN") or os.environ.get("DATABASE_AUTH_TOKEN"))
 DATA_FILE = os.environ.get("DATA_FILE", "data.json")  # запасной вариант без базы
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 
@@ -140,131 +142,174 @@ games: dict[int, dict] = {}
 pending: set[tuple[int, int]] = set()
 
 
-# ---------------------------------------------------------------- хранилище (Neon / Postgres)
+# ---------------------------------------------------------------- хранилище (Turso / LibSQL)
 
 pool = None
 
 
-def clean_dsn(url: str) -> str:
-    """Neon даёт строку с параметрами, которые asyncpg не понимает, — убираем их."""
-    parts = urllib.parse.urlsplit(url)
-    q = [
-        (k, v)
-        for k, v in urllib.parse.parse_qsl(parts.query)
-        if k not in ("channel_binding", "options")
-    ]
-    if not any(k == "sslmode" for k, _ in q):
-        q.append(("sslmode", "require"))
-    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(q)))
+class _Transaction:
+    """Транзакция LibSQL; используется при восстановлении больших наборов данных."""
+    def __init__(self, client):
+        self.client = client
+        self.tx = None
+
+    async def __aenter__(self):
+        self.tx = self.client.transaction()
+        return LibSQLConnection(self.tx)
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if self.tx is None:
+            return False
+        if exc_type is None:
+            await self.tx.commit()
+        else:
+            await self.tx.rollback()
+        return False
 
 
-def load_file():
-    try:
-        with open(DATA_FILE, encoding="utf-8") as f:
-            d = json.load(f)
-        allowed_chats.update({int(k): v for k, v in d.get("chats", {}).items()})
-        perm_tops.update(d.get("tops", {}))
-        for k, v in d.get("top_uids", {}).items():
-            perm_top_uids[int(k)] = v
-        debts.update({int(k): v for k, v in d.get("debts", {}).items()})
-        blacklist.update(d.get("black", {}))
-        for k, v in d.get("triggers", {}).items():
-            triggers[int(k)] = make_trigger(
-                v["phrase"], v["kind"], v.get("file_id"), v.get("text"), v.get("src_chat"), v.get("src_msg"),
-                v.get("chat_id"),
-            )
-        for c, m in d.get("link_allow", {}).items():
-            link_allow[int(c)] = dict(m)
-        for c, w in d.get("stopwords", {}).items():
-            stopwords[int(c)] = list(w)
-        for c, st in d.get("chat_settings", {}).items():
-            chat_settings[int(c)] = dict(st)
-        for k, n in d.get("warns", {}).items():
-            c, u = k.split(":")
-            warns[(int(c), int(u))] = n
-        for k, v in d.get("names", {}).items():
-            known_names[int(k)] = v
-        for k, v in d.get("known_chats", {}).items():
-            known_chats[int(k)] = v
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log.warning("не удалось прочитать %s: %s", DATA_FILE, e)
+class LibSQLConnection:
+    def __init__(self, client):
+        self.client = client
+
+    @staticmethod
+    def _sql(query: str) -> str:
+        # SQLite/libSQL понимает нумерованные ?1, ?2; они сохраняют исходный порядок аргументов.
+        return re.sub(r"\$(\d+)", r"?\1", query)
+
+    @staticmethod
+    def _dict_rows(result):
+        cols = list(getattr(result, "columns", []) or [])
+        out = []
+        for row in getattr(result, "rows", []) or []:
+            if isinstance(row, dict):
+                out.append(dict(row))
+            elif hasattr(row, "items"):
+                out.append(dict(row.items()))
+            else:
+                out.append(dict(zip(cols, row)))
+        return out
+
+    async def execute(self, query: str, *args):
+        return await self.client.execute(self._sql(query), list(args) if args else None)
+
+    async def fetch(self, query: str, *args):
+        result = await self.client.execute(self._sql(query), list(args) if args else None)
+        return self._dict_rows(result)
+
+    async def fetchrow(self, query: str, *args):
+        rows = await self.fetch(query, *args)
+        return rows[0] if rows else None
+
+    async def executemany(self, query: str, records):
+        for values in records:
+            await self.execute(query, *values)
+
+    def transaction(self):
+        return _Transaction(self.client)
 
 
-def save_file():
-    try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "chats": {str(k): v for k, v in allowed_chats.items()},
-                    "tops": perm_tops,
-                    "top_uids": {str(k): v for k, v in perm_top_uids.items()},
-                    "debts": {str(k): v for k, v in debts.items()},
-                    "black": blacklist,
-                    "triggers": {
-                        str(k): dict(t) for k, t in triggers.items()
-                    },
-                    "link_allow": {str(c): m for c, m in link_allow.items()},
-                    "stopwords": {str(c): w for c, w in stopwords.items()},
-                    "chat_settings": {str(c): st for c, st in chat_settings.items()},
-                    "warns": {f"{c}:{u}": n for (c, u), n in warns.items()},
-                    "names": {str(k): v for k, v in known_names.items()},
-                    "known_chats": {str(k): v for k, v in known_chats.items()},
-                },
-                f,
-                ensure_ascii=False,
-            )
-    except Exception as e:
-        log.warning("не удалось сохранить %s: %s", DATA_FILE, e)
+class LibSQLPool:
+    def __init__(self, client):
+        self.client = client
+        self.connection = LibSQLConnection(client)
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self.connection
+
+    async def execute(self, query: str, *args):
+        return await self.connection.execute(query, *args)
+
+    async def fetch(self, query: str, *args):
+        return await self.connection.fetch(query, *args)
+
+    async def fetchrow(self, query: str, *args):
+        return await self.connection.fetchrow(query, *args)
+
+    async def close(self):
+        close = getattr(self.client, "close", None)
+        if close:
+            result = close()
+            if asyncio.iscoroutine(result):
+                await result
+
+
+def _libsql_url(url: str) -> str:
+    url = url.strip()
+    # Turso выдаёт libsql://; SDK понимает эту схему напрямую.
+    if url.startswith("libsql://") or url.startswith("wss://") or url.startswith("ws://"):
+        return url
+    raise ValueError("DATABASE_URL должен начинаться с libsql:// или https://")
+
+
+async def _ensure_column(c, table: str, column: str, declaration: str):
+    rows = await c.fetch(f"PRAGMA table_info({table})")
+    if column not in {r["name"] for r in rows}:
+        await c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+async def _ensure_trigger_schema(c):
+    # В старой PostgreSQL-схеме phrase был UNIQUE глобально. В новой версии
+    # уникальность должна быть парой (chat_id, phrase), поэтому при необходимости
+    # пересоздаём таблицу, предварительно копируя все строки.
+    indexes = await c.fetch("PRAGMA index_list(triggers)")
+    global_phrase_unique = False
+    for idx in indexes:
+        if idx.get("unique"):
+            cols = await c.fetch(f"PRAGMA index_info('{idx['name']}')")
+            if [x["name"] for x in cols] == ["phrase"]:
+                global_phrase_unique = True
+                break
+    if global_phrase_unique:
+        await c.execute("""CREATE TABLE triggers_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phrase TEXT NOT NULL, kind TEXT NOT NULL, file_id TEXT, content TEXT,
+            src_chat INTEGER, src_msg INTEGER, chat_id INTEGER
+        )""")
+        old_cols = {r["name"] for r in await c.fetch("PRAGMA table_info(triggers)")}
+        fields = ["id", "phrase", "kind", "file_id", "content"]
+        for optional in ("src_chat", "src_msg", "chat_id"):
+            if optional in old_cols:
+                fields.append(optional)
+        select_fields = fields + [x for x in ("src_chat", "src_msg", "chat_id") if x not in fields]
+        expressions = [x if x in fields else "NULL AS " + x for x in select_fields]
+        await c.execute(
+            "INSERT INTO triggers_new (" + ",".join(select_fields) + ") SELECT " + ",".join(expressions) + " FROM triggers"
+        )
+        await c.execute("DROP TABLE triggers")
+        await c.execute("ALTER TABLE triggers_new RENAME TO triggers")
+    await _ensure_column(c, "triggers", "src_chat", "INTEGER")
+    await _ensure_column(c, "triggers", "src_msg", "INTEGER")
+    await _ensure_column(c, "triggers", "chat_id", "INTEGER")
+    await c.execute("CREATE UNIQUE INDEX IF NOT EXISTS triggers_chat_phrase ON triggers (chat_id, phrase)")
 
 
 async def init_storage():
     global pool
     if DATABASE_URL:
-        pool = await asyncpg.create_pool(
-            clean_dsn(DATABASE_URL),
-            min_size=1,
-            max_size=3,
-            statement_cache_size=0,  # нужно для pooled-подключения Neon (pgbouncer)
-            max_inactive_connection_lifetime=120,
-            command_timeout=30,
-        )
+        client = libsql_client.create_client(_libsql_url(DATABASE_URL), auth_token=TURSO_AUTH_TOKEN)
+        pool = LibSQLPool(client)
         async with pool.acquire() as c:
-            await c.execute(
-                "CREATE TABLE IF NOT EXISTS chats ("
-                " chat_id BIGINT PRIMARY KEY, title TEXT NOT NULL DEFAULT '');"
-                "CREATE TABLE IF NOT EXISTS tops ("
-                " user_key TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '');"
-                "CREATE TABLE IF NOT EXISTS debts ("
-                " id BIGSERIAL PRIMARY KEY, user_key TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',"
-                " title TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());"
-                "CREATE TABLE IF NOT EXISTS blacklist ("
-                " user_key TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '',"
-                " reason TEXT NOT NULL DEFAULT '');"
-                "CREATE TABLE IF NOT EXISTS triggers ("
-                " id BIGSERIAL PRIMARY KEY, phrase TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,"
-                " file_id TEXT, content TEXT);"
-                "ALTER TABLE triggers ADD COLUMN IF NOT EXISTS src_chat BIGINT;"
-                "ALTER TABLE triggers ADD COLUMN IF NOT EXISTS src_msg BIGINT;"
-                "ALTER TABLE triggers ADD COLUMN IF NOT EXISTS chat_id BIGINT;"
-                "ALTER TABLE triggers DROP CONSTRAINT IF EXISTS triggers_phrase_key;"
-                "CREATE UNIQUE INDEX IF NOT EXISTS triggers_chat_phrase ON triggers (chat_id, phrase);"
-                "ALTER TABLE tops ADD COLUMN IF NOT EXISTS user_id BIGINT;"
-                "ALTER TABLE debts ADD COLUMN IF NOT EXISTS user_id BIGINT;"
-                "ALTER TABLE blacklist ADD COLUMN IF NOT EXISTS user_id BIGINT;"
-                "CREATE TABLE IF NOT EXISTS link_allow (chat_id BIGINT NOT NULL, user_key TEXT NOT NULL,"
-                " label TEXT NOT NULL DEFAULT '', PRIMARY KEY (chat_id, user_key));"
-                "CREATE TABLE IF NOT EXISTS stopwords (chat_id BIGINT NOT NULL, word TEXT NOT NULL,"
-                " PRIMARY KEY (chat_id, word));"
-                "CREATE TABLE IF NOT EXISTS chat_cfg (chat_id BIGINT PRIMARY KEY, data TEXT NOT NULL);"
-                "CREATE TABLE IF NOT EXISTS warns (chat_id BIGINT NOT NULL, user_id BIGINT NOT NULL,"
-                " cnt INT NOT NULL, PRIMARY KEY (chat_id, user_id));"
-                "CREATE TABLE IF NOT EXISTS seen_users (username TEXT PRIMARY KEY, user_id BIGINT NOT NULL);"
-                "CREATE TABLE IF NOT EXISTS user_names (user_id BIGINT PRIMARY KEY, username TEXT,"
-                " name TEXT NOT NULL DEFAULT '', hist TEXT NOT NULL DEFAULT '[]');"
-                "CREATE TABLE IF NOT EXISTS known_chats (chat_id BIGINT PRIMARY KEY, title TEXT NOT NULL DEFAULT '')"
-            )
+            schema = [
+                "CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '')",
+                "CREATE TABLE IF NOT EXISTS tops (user_key TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '')",
+                "CREATE TABLE IF NOT EXISTS debts (id INTEGER PRIMARY KEY AUTOINCREMENT, user_key TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+                "CREATE TABLE IF NOT EXISTS blacklist (user_key TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '')",
+                "CREATE TABLE IF NOT EXISTS triggers (id INTEGER PRIMARY KEY AUTOINCREMENT, phrase TEXT NOT NULL, kind TEXT NOT NULL, file_id TEXT, content TEXT, src_chat INTEGER, src_msg INTEGER, chat_id INTEGER)",
+                "CREATE TABLE IF NOT EXISTS link_allow (chat_id INTEGER NOT NULL, user_key TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', PRIMARY KEY (chat_id, user_key))",
+                "CREATE TABLE IF NOT EXISTS stopwords (chat_id INTEGER NOT NULL, word TEXT NOT NULL, PRIMARY KEY (chat_id, word))",
+                "CREATE TABLE IF NOT EXISTS chat_cfg (chat_id INTEGER PRIMARY KEY, data TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS warns (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))",
+                "CREATE TABLE IF NOT EXISTS seen_users (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS user_names (user_id INTEGER PRIMARY KEY, username TEXT, name TEXT NOT NULL DEFAULT '', hist TEXT NOT NULL DEFAULT '[]')",
+                "CREATE TABLE IF NOT EXISTS known_chats (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '')",
+            ]
+            for statement in schema:
+                await c.execute(statement)
+            await _ensure_column(c, "tops", "user_id", "INTEGER")
+            await _ensure_column(c, "debts", "user_id", "INTEGER")
+            await _ensure_column(c, "blacklist", "user_id", "INTEGER")
+            await _ensure_trigger_schema(c)
             for r in await c.fetch("SELECT chat_id, title FROM chats"):
                 allowed_chats[r["chat_id"]] = r["title"]
             for r in await c.fetch("SELECT user_key, label, user_id FROM tops"):
@@ -272,22 +317,16 @@ async def init_storage():
                 if r["user_id"]:
                     perm_top_uids[r["user_id"]] = r["user_key"]
             for r in await c.fetch("SELECT id, user_key, label, title, user_id FROM debts ORDER BY id"):
-                debts[r["id"]] = {
-                    "key": r["user_key"], "label": r["label"], "title": r["title"], "uid": r["user_id"],
-                }
+                debts[r["id"]] = {"key": r["user_key"], "label": r["label"], "title": r["title"], "uid": r["user_id"]}
             for r in await c.fetch("SELECT user_key, label, reason, user_id FROM blacklist"):
                 blacklist[r["user_key"]] = {"label": r["label"], "reason": r["reason"], "uid": r["user_id"]}
-            for r in await c.fetch(
-                "SELECT id, phrase, kind, file_id, content, src_chat, src_msg, chat_id FROM triggers ORDER BY id"
-            ):
-                triggers[r["id"]] = make_trigger(
-                    r["phrase"], r["kind"], r["file_id"], r["content"], r["src_chat"], r["src_msg"], r["chat_id"]
-                )
+            for r in await c.fetch("SELECT id, phrase, kind, file_id, content, src_chat, src_msg, chat_id FROM triggers ORDER BY id"):
+                triggers[r["id"]] = make_trigger(r["phrase"], r["kind"], r["file_id"], r["content"], r["src_chat"], r["src_msg"], r["chat_id"])
             for r in await c.fetch("SELECT chat_id, user_key, label FROM link_allow"):
                 link_allow.setdefault(r["chat_id"], {})[r["user_key"]] = r["label"]
             for r in await c.fetch("SELECT chat_id, word FROM stopwords"):
                 stopwords.setdefault(r["chat_id"], []).append(r["word"])
-            try:  # настройки из прошлой версии (таблица chat_settings), если она есть
+            try:
                 for r in await c.fetch("SELECT chat_id, antilink FROM chat_settings"):
                     chat_settings.setdefault(r["chat_id"], {})["antilink"] = r["antilink"]
             except Exception:
@@ -301,18 +340,10 @@ async def init_storage():
             for r in await c.fetch("SELECT chat_id, title FROM known_chats"):
                 known_chats[r["chat_id"]] = r["title"]
             for r in await c.fetch("SELECT user_id, username, name, hist FROM user_names"):
-                known_names[r["user_id"]] = {
-                    "username": r["username"], "name": r["name"], "hist": json.loads(r["hist"]),
-                }
-        log.info(
-            "База подключена: чатов %d, топов %d, долгов %d, в черном списке %d",
-            len(allowed_chats), len(perm_tops), len(debts), len(blacklist),
-        )
+                known_names[r["user_id"]] = {"username": r["username"], "name": r["name"], "hist": json.loads(r["hist"])}
+        log.info("Turso LibSQL подключена: чатов %d, топов %d, долгов %d, в черном списке %d", len(allowed_chats), len(perm_tops), len(debts), len(blacklist))
     else:
-        log.warning(
-            "DATABASE_URL не задан — данные хранятся в файле %s и пропадут при деплое на бесплатном Render",
-            DATA_FILE,
-        )
+        log.warning("DATABASE_URL не задан — данные хранятся в файле %s и могут пропасть при деплое", DATA_FILE)
         load_file()
     for x in os.environ.get("ALLOWED_CHATS", "").split(","):
         x = x.strip()
@@ -322,7 +353,7 @@ async def init_storage():
 
 
 async def db_exec(query: str, *args) -> bool:
-    """Выполнить запись в базу (с одним повтором, если Neon «проснулся» не сразу)."""
+    """Выполнить запись в Turso с одним повтором при временной сетевой ошибке."""
     if pool is None:
         save_file()
         return True
@@ -330,7 +361,7 @@ async def db_exec(query: str, *args) -> bool:
         try:
             await pool.execute(query, *args)
             return True
-        except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError) as e:
+        except (OSError, TimeoutError, ConnectionError) as e:
             log.warning("база недоступна, повтор: %s", e)
             await asyncio.sleep(1.5)
         except Exception as e:
@@ -379,7 +410,7 @@ async def db_fetchrow(query: str, *args):
     for _ in range(2):
         try:
             return await pool.fetchrow(query, *args)
-        except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError) as e:
+        except (OSError, TimeoutError, ConnectionError) as e:
             log.warning("база недоступна, повтор: %s", e)
             await asyncio.sleep(1.5)
         except Exception as e:
@@ -4230,65 +4261,60 @@ def apply_chat(d: dict, chat_id: int):
 
 
 async def storage_replace_all() -> bool:
-    """После полного восстановления: перезаписывает все таблицы данными из памяти (одной транзакцией)."""
+    """После полного восстановления атомарно перезаписывает таблицы данными из памяти."""
     if pool is None:
         save_file()
         return True
     try:
         async with pool.acquire() as c:
-            async with c.transaction():
+            async with c.transaction() as tx:
                 for t in ("chats", "tops", "debts", "blacklist", "triggers", "link_allow", "stopwords",
                           "chat_cfg", "warns", "seen_users", "user_names"):
-                    await c.execute(f"DELETE FROM {t}")
-                await c.executemany("INSERT INTO chats (chat_id, title) VALUES ($1, $2)", list(allowed_chats.items()))
+                    await tx.execute(f"DELETE FROM {t}")
+                await tx.executemany("INSERT INTO chats (chat_id, title) VALUES ($1, $2)", list(allowed_chats.items()))
                 top_uid = {k: u for u, k in perm_top_uids.items()}
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO tops (user_key, label, user_id) VALUES ($1, $2, $3)",
                     [(k, v, top_uid.get(k)) for k, v in perm_tops.items()],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO debts (id, user_key, label, title, user_id) VALUES ($1, $2, $3, $4, $5)",
                     [(i, d["key"], d["label"], d["title"], d.get("uid")) for i, d in debts.items()],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO blacklist (user_key, label, reason, user_id) VALUES ($1, $2, $3, $4)",
                     [(k, e["label"], e.get("reason", ""), e.get("uid")) for k, e in blacklist.items()],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO triggers (id, phrase, kind, file_id, content, src_chat, src_msg, chat_id) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     [(i, t["phrase"], t["kind"], t.get("file_id"), t.get("text"), t.get("src_chat"), t.get("src_msg"),
                       t.get("chat_id")) for i, t in triggers.items()],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO link_allow (chat_id, user_key, label) VALUES ($1, $2, $3)",
                     [(ch, k, lb) for ch, m in link_allow.items() for k, lb in m.items()],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO stopwords (chat_id, word) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                     [(ch, w) for ch, ws in stopwords.items() for w in ws],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO chat_cfg (chat_id, data) VALUES ($1, $2)",
                     [(ch, json.dumps(st, ensure_ascii=False)) for ch, st in chat_settings.items()],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO warns (chat_id, user_id, cnt) VALUES ($1, $2, $3)",
                     [(ch, u, n) for (ch, u), n in warns.items()],
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO seen_users (username, user_id) VALUES ($1, $2)", list(seen_users.items())
                 )
-                await c.executemany(
+                await tx.executemany(
                     "INSERT INTO user_names (user_id, username, name, hist) VALUES ($1, $2, $3, $4)",
                     [(u, r["username"], r["name"], json.dumps(r["hist"], ensure_ascii=False))
                      for u, r in known_names.items()],
                 )
-                for table in ("debts", "triggers"):  # счётчик номеров должен идти дальше максимального
-                    await c.execute(
-                        f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), m) "
-                        f"FROM (SELECT MAX(id) AS m FROM {table}) x WHERE m IS NOT NULL"
-                    )
         return True
     except Exception as e:
         log.error("не удалось записать восстановленные данные в базу: %s", e)
@@ -4316,10 +4342,6 @@ async def persist_chat(chat_id: int) -> bool:
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                 i, t["phrase"], t["kind"], t.get("file_id"), t.get("text"), t.get("src_chat"), t.get("src_msg"), chat_id,
             ) and ok
-    ok = await db_exec(
-        "SELECT setval(pg_get_serial_sequence('triggers', 'id'), m) "
-        "FROM (SELECT MAX(id) AS m FROM triggers) x WHERE m IS NOT NULL"
-    ) and ok
     return ok
 
 
