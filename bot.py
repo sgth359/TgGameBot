@@ -13,7 +13,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import libsql_client
+import turso_serverless
 from contextlib import asynccontextmanager
 import httpx
 from aiohttp import web
@@ -148,70 +148,96 @@ pool = None
 
 
 class _Transaction:
-    """Транзакция LibSQL; используется при восстановлении больших наборов данных."""
-    def __init__(self, client):
-        self.client = client
-        self.tx = None
+    """Транзакция поверх DB-API соединения Turso Serverless."""
+    def __init__(self, connection):
+        self.connection = connection
 
     async def __aenter__(self):
-        self.tx = self.client.transaction()
-        return LibSQLConnection(self.tx)
+        await self.connection.execute("BEGIN")
+        return self.connection
 
     async def __aexit__(self, exc_type, exc, tb):
-        if self.tx is None:
-            return False
-        if exc_type is None:
-            await self.tx.commit()
-        else:
-            await self.tx.rollback()
+        await self.connection.execute("COMMIT" if exc_type is None else "ROLLBACK")
         return False
 
 
 class LibSQLConnection:
-    def __init__(self, client):
-        self.client = client
+    """Async-адаптер над официальным HTTP-драйвером turso_serverless."""
+    def __init__(self, raw):
+        self.raw = raw
+        self._lock = asyncio.Lock()
+        self._in_transaction = False
 
     @staticmethod
     def _sql(query: str) -> str:
-        # SQLite/libSQL понимает нумерованные ?1, ?2; они сохраняют исходный порядок аргументов.
+        # SQLite/libSQL понимает нумерованные ?1, ?2.
         return re.sub(r"\$(\d+)", r"?\1", query)
 
+    async def _run(self, func, *args):
+        # Соединение общее для обработчиков; сериализуем обращения к нему.
+        async with self._lock:
+            return await asyncio.to_thread(func, *args)
+
     @staticmethod
-    def _dict_rows(result):
-        cols = list(getattr(result, "columns", []) or [])
+    def _cursor_rows(cursor):
+        rows = cursor.fetchall()
+        description = cursor.description or []
+        names = [col[0] for col in description]
         out = []
-        for row in getattr(result, "rows", []) or []:
+        for row in rows:
             if isinstance(row, dict):
                 out.append(dict(row))
-            elif hasattr(row, "items"):
-                out.append(dict(row.items()))
+            elif hasattr(row, "keys"):
+                out.append({key: row[key] for key in row.keys()})
             else:
-                out.append(dict(zip(cols, row)))
+                out.append(dict(zip(names, row)))
         return out
 
+    def _execute_sync(self, sql, params):
+        cursor = self.raw.execute(sql, params)
+        command = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        if command == "BEGIN":
+            self._in_transaction = True
+        elif command in ("COMMIT", "END", "ROLLBACK"):
+            self._in_transaction = False
+        elif not self._in_transaction:
+            # Старый async-драйвер фиксировал каждый запрос отдельно.
+            # Сохраняем такое же поведение для обычных обработчиков бота.
+            self.raw.commit()
+        return cursor
+
     async def execute(self, query: str, *args):
-        return await self.client.execute(self._sql(query), list(args) if args else None)
+        params = tuple(args) if args else ()
+        return await self._run(self._execute_sync, self._sql(query), params)
 
     async def fetch(self, query: str, *args):
-        result = await self.client.execute(self._sql(query), list(args) if args else None)
-        return self._dict_rows(result)
+        cursor = await self.execute(query, *args)
+        return await self._run(self._cursor_rows, cursor)
 
     async def fetchrow(self, query: str, *args):
         rows = await self.fetch(query, *args)
         return rows[0] if rows else None
 
     async def executemany(self, query: str, records):
-        for values in records:
-            await self.execute(query, *values)
+        sql = self._sql(query)
+        rows = [tuple(values) for values in records]
+        if not rows:
+            return None
+        def run_many():
+            cursor = self.raw.executemany(sql, rows)
+            if not self._in_transaction:
+                self.raw.commit()
+            return cursor
+        return await self._run(run_many)
 
     def transaction(self):
-        return _Transaction(self.client)
+        return _Transaction(self)
 
 
 class LibSQLPool:
-    def __init__(self, client):
-        self.client = client
-        self.connection = LibSQLConnection(client)
+    def __init__(self, raw):
+        self.raw = raw
+        self.connection = LibSQLConnection(raw)
 
     @asynccontextmanager
     async def acquire(self):
@@ -227,17 +253,16 @@ class LibSQLPool:
         return await self.connection.fetchrow(query, *args)
 
     async def close(self):
-        close = getattr(self.client, "close", None)
+        close = getattr(self.raw, "close", None)
         if close:
-            result = close()
-            if asyncio.iscoroutine(result):
-                await result
+            await self.connection._run(close)
 
 
 def _libsql_url(url: str) -> str:
     url = url.strip()
-    # Turso выдаёт libsql://; SDK понимает эту схему напрямую.
-    if url.startswith("libsql://") or url.startswith("wss://") or url.startswith("ws://"):
+    # turso_serverless работает по HTTP; официальный URL Turso libsql://
+    # принимается драйвером напрямую и не требует WebSocket.
+    if url.startswith(("libsql://", "https://")):
         return url
     raise ValueError("DATABASE_URL должен начинаться с libsql:// или https://")
 
@@ -287,8 +312,10 @@ async def _ensure_trigger_schema(c):
 async def init_storage():
     global pool
     if DATABASE_URL:
-        client = libsql_client.create_client(_libsql_url(DATABASE_URL), auth_token=TURSO_AUTH_TOKEN)
-        pool = LibSQLPool(client)
+        if not TURSO_AUTH_TOKEN:
+            raise RuntimeError("Не задан TURSO_AUTH_TOKEN (или TURSO_TOKEN)")
+        raw = turso_serverless.connect(_libsql_url(DATABASE_URL), auth_token=TURSO_AUTH_TOKEN)
+        pool = LibSQLPool(raw)
         async with pool.acquire() as c:
             schema = [
                 "CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '')",

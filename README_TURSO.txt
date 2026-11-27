@@ -1,32 +1,21 @@
-Istock Games Bot — Turso / LibSQL build
+IstockBot — Turso HTTP driver
 
-FILES
-- bot.py: adapted bot source
-- requirements.txt: Python dependencies, including libsql-client
+Причина обновления:
+Старый libsql-client использовал WebSocket/Hrana. Этот транспорт для Turso Cloud устарел; в актуальном драйвере используется turso_serverless по HTTP.
 
-RENDER ENVIRONMENT
-1. DATABASE_URL = libsql://<your-database-host>.turso.io
-   (The code also accepts TURSO_DATABASE_URL if DATABASE_URL is not set.)
-2. TURSO_AUTH_TOKEN = <your Turso database auth token>
-   (TURSO_TOKEN and DATABASE_AUTH_TOKEN are accepted as aliases.)
-3. Keep BOT_TOKEN, ADMIN_IDS, ALLOWED_CHATS and the other existing environment
-   variables unchanged.
+Render Environment:
+DATABASE_URL=libsql://<database-host>.turso.io
+TURSO_AUTH_TOKEN=<database-auth-token>
+BOT_TOKEN=<telegram-bot-token>
 
-IMPORTANT
-- Do not put the Turso auth token in the source code or commit it to Git.
-- Back up the Turso database before the first deployment.
-- The schema initialization is non-destructive. It creates missing tables and
-  columns. If the old triggers table has a global UNIQUE(phrase) index, it is
-  rebuilt while copying its existing rows, then uniqueness is set per chat.
-- This code does not automatically copy records from a separate PostgreSQL
-  database or from a Render filesystem data.json into Turso. If the only copy
-  of your current data is in either of those locations, export/attach that
-  source before switching the live deployment.
+Остальные переменные бота (ADMIN_IDS, ALLOWED_CHATS и т.п.) оставьте без изменений.
 
-CHECKS PERFORMED
-- Python syntax compilation passed.
-- A local SQLite/LibSQL-compatible smoke test passed for schema creation,
-  data-preserving migration of a legacy global trigger uniqueness index,
-  per-chat duplicate trigger phrases, and INSERT ... RETURNING.
-- A live Turso connection was not tested because no database URL/token was
-  supplied and this environment cannot install packages from the network.
+Что сделать:
+1. Заменить bot.py и requirements.txt файлами из архива.
+2. В Render выполнить Clear build cache & deploy (или обычный Manual Deploy после обновления зависимостей).
+3. Проверить, что DATABASE_URL — именно URL из `turso db show <database> --url`, без токена в строке.
+4. Проверить, что TURSO_AUTH_TOKEN — свежий database auth token именно от этой базы.
+
+Новый драйвер работает по HTTP, а не WebSocket. SQL-схема и игровые обработчики не переписывались.
+
+Важно: соединение с реальной базой здесь не проверялось — для этого нужны ваши URL и токен. Не присылайте токен в чат или логи.
