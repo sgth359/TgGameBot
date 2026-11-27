@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import html
+import io
 import json
 import logging
 import os
@@ -22,6 +23,8 @@ from telegram.ext import (
     Application,
     ApplicationHandlerStop,
     CallbackQueryHandler,
+    ChatMemberHandler,
+    ChatJoinRequestHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -83,6 +86,31 @@ DEFAULT_SETTINGS = {
     "warn_limit": WARN_LIMIT,
     "warn_mute_h": WARN_MUTE_HOURS,
     "nickwatch": True,  # сообщать в чат о смене ника
+    "welcome_on": False,
+    "welcome_text": "Добро пожаловать, {имя}!",
+    "welcome_del": 0,  # через сколько секунд удалять приветствие (0 — не удалять)
+    "bye_on": False,
+    "bye_text": "{имя} покинул чат.",
+    "welcome_media": None, "welcome_buttons": [],  # медиа и URL-кнопки приветствия
+    "bye_media": None, "bye_buttons": [],
+    "welcome_below": False, "bye_below": False, "rm_below": False,  # медиа под текстом (подпись над медиа)
+    "welcome_thread": None, "bye_thread": None, "rm_thread": None,  # тема форума для публикации
+    "rm_on": False, "rm_text": "", "rm_media": None, "rm_buttons": [],  # повторяющееся сообщение
+    "rm_every": 360, "rm_del": True, "rm_last": 0, "rm_last_msg": None,
+    "rules_text": "",
+    "captcha": False,
+    "captcha_min": 3,
+    "media_block": [],  # запрещённые типы сообщений
+    "alpha_block": [],  # запрещённые алфавиты
+    "maxlen": 0,  # максимальная длина сообщения (0 — без ограничений)
+    "repeat": 0,  # сколько одинаковых сообщений подряд считать повтором (0 — выкл)
+    "log_chat": None,  # куда писать журнал событий
+    "call_admin": False,
+    "join_mode": False,
+    "del_service": False,
+    "bot_guard": False,
+    "no_channels": False,
+    "antispam": False,  # массовые упоминания, много ссылок или хэштегов в одном сообщении
 }
 # предупреждения: (chat_id, user_id) -> количество
 warns: dict[tuple[int, int], int] = {}
@@ -90,8 +118,17 @@ warns: dict[tuple[int, int], int] = {}
 seen_users: dict[str, int] = {}
 # как человека зовут сейчас и раньше: user_id -> {"username", "name", "hist": [строки]}
 known_names: dict[int, dict] = {}
+# группы, где бот состоит (чтобы подключать их кнопкой в личке): chat_id -> название
+known_chats: dict[int, str] = {}
 # смена ника, о которой ещё не сообщили в некоторых чатах: user_id -> {"old", "new", "chats"}
 name_pending: dict[int, dict] = {}
+# капча: (chat_id, user_id) -> {"msg_id", "task", "thread", "name"}
+captcha_pending: dict[tuple[int, int], dict] = {}
+silent_left: set = set()  # исключённые ботом: прощание о них не пишем
+call_last: dict[int, float] = {}
+repeat_log: dict[tuple[int, int], deque] = {}
+# постоянные топы по ID: user_id -> ключ в perm_tops
+perm_top_uids: dict[int, str] = {}
 admin_cache: dict[tuple[int, int], tuple[float, bool]] = {}
 # ждём ответ от админа в личке (своё время ночи, часовой пояс, новое стоп-слово)
 dm_input: dict[int, dict] = {}
@@ -127,11 +164,14 @@ def load_file():
             d = json.load(f)
         allowed_chats.update({int(k): v for k, v in d.get("chats", {}).items()})
         perm_tops.update(d.get("tops", {}))
+        for k, v in d.get("top_uids", {}).items():
+            perm_top_uids[int(k)] = v
         debts.update({int(k): v for k, v in d.get("debts", {}).items()})
         blacklist.update(d.get("black", {}))
         for k, v in d.get("triggers", {}).items():
             triggers[int(k)] = make_trigger(
-                v["phrase"], v["kind"], v.get("file_id"), v.get("text"), v.get("src_chat"), v.get("src_msg")
+                v["phrase"], v["kind"], v.get("file_id"), v.get("text"), v.get("src_chat"), v.get("src_msg"),
+                v.get("chat_id"),
             )
         for c, m in d.get("link_allow", {}).items():
             link_allow[int(c)] = dict(m)
@@ -144,6 +184,8 @@ def load_file():
             warns[(int(c), int(u))] = n
         for k, v in d.get("names", {}).items():
             known_names[int(k)] = v
+        for k, v in d.get("known_chats", {}).items():
+            known_chats[int(k)] = v
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -157,6 +199,7 @@ def save_file():
                 {
                     "chats": {str(k): v for k, v in allowed_chats.items()},
                     "tops": perm_tops,
+                    "top_uids": {str(k): v for k, v in perm_top_uids.items()},
                     "debts": {str(k): v for k, v in debts.items()},
                     "black": blacklist,
                     "triggers": {
@@ -167,6 +210,7 @@ def save_file():
                     "chat_settings": {str(c): st for c, st in chat_settings.items()},
                     "warns": {f"{c}:{u}": n for (c, u), n in warns.items()},
                     "names": {str(k): v for k, v in known_names.items()},
+                    "known_chats": {str(k): v for k, v in known_chats.items()},
                 },
                 f,
                 ensure_ascii=False,
@@ -203,6 +247,10 @@ async def init_storage():
                 " file_id TEXT, content TEXT);"
                 "ALTER TABLE triggers ADD COLUMN IF NOT EXISTS src_chat BIGINT;"
                 "ALTER TABLE triggers ADD COLUMN IF NOT EXISTS src_msg BIGINT;"
+                "ALTER TABLE triggers ADD COLUMN IF NOT EXISTS chat_id BIGINT;"
+                "ALTER TABLE triggers DROP CONSTRAINT IF EXISTS triggers_phrase_key;"
+                "CREATE UNIQUE INDEX IF NOT EXISTS triggers_chat_phrase ON triggers (chat_id, phrase);"
+                "ALTER TABLE tops ADD COLUMN IF NOT EXISTS user_id BIGINT;"
                 "ALTER TABLE debts ADD COLUMN IF NOT EXISTS user_id BIGINT;"
                 "ALTER TABLE blacklist ADD COLUMN IF NOT EXISTS user_id BIGINT;"
                 "CREATE TABLE IF NOT EXISTS link_allow (chat_id BIGINT NOT NULL, user_key TEXT NOT NULL,"
@@ -214,12 +262,15 @@ async def init_storage():
                 " cnt INT NOT NULL, PRIMARY KEY (chat_id, user_id));"
                 "CREATE TABLE IF NOT EXISTS seen_users (username TEXT PRIMARY KEY, user_id BIGINT NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS user_names (user_id BIGINT PRIMARY KEY, username TEXT,"
-                " name TEXT NOT NULL DEFAULT '', hist TEXT NOT NULL DEFAULT '[]')"
+                " name TEXT NOT NULL DEFAULT '', hist TEXT NOT NULL DEFAULT '[]');"
+                "CREATE TABLE IF NOT EXISTS known_chats (chat_id BIGINT PRIMARY KEY, title TEXT NOT NULL DEFAULT '')"
             )
             for r in await c.fetch("SELECT chat_id, title FROM chats"):
                 allowed_chats[r["chat_id"]] = r["title"]
-            for r in await c.fetch("SELECT user_key, label FROM tops"):
+            for r in await c.fetch("SELECT user_key, label, user_id FROM tops"):
                 perm_tops[r["user_key"]] = r["label"]
+                if r["user_id"]:
+                    perm_top_uids[r["user_id"]] = r["user_key"]
             for r in await c.fetch("SELECT id, user_key, label, title, user_id FROM debts ORDER BY id"):
                 debts[r["id"]] = {
                     "key": r["user_key"], "label": r["label"], "title": r["title"], "uid": r["user_id"],
@@ -227,10 +278,10 @@ async def init_storage():
             for r in await c.fetch("SELECT user_key, label, reason, user_id FROM blacklist"):
                 blacklist[r["user_key"]] = {"label": r["label"], "reason": r["reason"], "uid": r["user_id"]}
             for r in await c.fetch(
-                "SELECT id, phrase, kind, file_id, content, src_chat, src_msg FROM triggers ORDER BY id"
+                "SELECT id, phrase, kind, file_id, content, src_chat, src_msg, chat_id FROM triggers ORDER BY id"
             ):
                 triggers[r["id"]] = make_trigger(
-                    r["phrase"], r["kind"], r["file_id"], r["content"], r["src_chat"], r["src_msg"]
+                    r["phrase"], r["kind"], r["file_id"], r["content"], r["src_chat"], r["src_msg"], r["chat_id"]
                 )
             for r in await c.fetch("SELECT chat_id, user_key, label FROM link_allow"):
                 link_allow.setdefault(r["chat_id"], {})[r["user_key"]] = r["label"]
@@ -247,6 +298,8 @@ async def init_storage():
                 warns[(r["chat_id"], r["user_id"])] = r["cnt"]
             for r in await c.fetch("SELECT username, user_id FROM seen_users"):
                 seen_users[r["username"]] = r["user_id"]
+            for r in await c.fetch("SELECT chat_id, title FROM known_chats"):
+                known_chats[r["chat_id"]] = r["title"]
             for r in await c.fetch("SELECT user_id, username, name, hist FROM user_names"):
                 known_names[r["user_id"]] = {
                     "username": r["username"], "name": r["name"], "hist": json.loads(r["hist"]),
@@ -265,6 +318,7 @@ async def init_storage():
         x = x.strip()
         if re.fullmatch(r"-?\d+", x):
             allowed_chats.setdefault(int(x), "?")
+    await migrate_legacy_triggers()
 
 
 async def db_exec(query: str, *args) -> bool:
@@ -300,18 +354,23 @@ async def storage_del_chat(chat_id: int) -> bool:
     return await db_exec("DELETE FROM chats WHERE chat_id = $1", chat_id)
 
 
-async def storage_add_top(key: str, label: str) -> bool:
+async def storage_add_top(key: str, label: str, uid=None) -> bool:
     perm_tops[key] = label
+    if uid:
+        perm_top_uids[uid] = key
     return await db_exec(
-        "INSERT INTO tops (user_key, label) VALUES ($1, $2) "
-        "ON CONFLICT (user_key) DO UPDATE SET label = EXCLUDED.label",
+        "INSERT INTO tops (user_key, label, user_id) VALUES ($1, $2, $3) "
+        "ON CONFLICT (user_key) DO UPDATE SET label = EXCLUDED.label, user_id = EXCLUDED.user_id",
         key,
         label,
+        uid,
     )
 
 
 async def storage_del_top(key: str) -> bool:
     perm_tops.pop(key, None)
+    for uid in [u for u, k in perm_top_uids.items() if k == key]:
+        del perm_top_uids[uid]
     return await db_exec("DELETE FROM tops WHERE user_key = $1", key)
 
 
@@ -374,7 +433,7 @@ async def storage_del_black(key: str) -> bool:
     return await db_exec("DELETE FROM blacklist WHERE user_key = $1", key)
 
 
-def make_trigger(phrase: str, kind: str, file_id, text, src_chat=None, src_msg=None) -> dict:
+def make_trigger(phrase: str, kind: str, file_id, text, src_chat=None, src_msg=None, chat_id=None) -> dict:
     return {
         "phrase": phrase,
         "kind": kind,
@@ -382,13 +441,16 @@ def make_trigger(phrase: str, kind: str, file_id, text, src_chat=None, src_msg=N
         "text": text,
         "src_chat": src_chat,  # откуда пересылать (режим «пересланное»)
         "src_msg": src_msg,
+        "chat_id": chat_id,  # чат, которому принадлежит триггер (у каждого чата свои)
     }
 
 
-async def storage_set_trigger(phrase: str, kind: str, file_id, text, src_chat=None, src_msg=None):
-    """Создаёт триггер или заменяет существующий с той же фразой. Возвращает номер или None."""
+async def storage_set_trigger(phrase: str, kind: str, file_id, text, src_chat=None, src_msg=None, chat_id=None):
+    """Создаёт триггер чата или заменяет существующий с той же фразой в этом чате. Возвращает номер или None."""
     phrase = phrase.lower()
-    existing = next((i for i, t in triggers.items() if t["phrase"] == phrase), None)
+    existing = next(
+        (i for i, t in triggers.items() if t["phrase"] == phrase and t.get("chat_id") == chat_id), None
+    )
     if pool is None:
         tid = existing or max(triggers, default=0) + 1
     elif existing:
@@ -407,22 +469,38 @@ async def storage_set_trigger(phrase: str, kind: str, file_id, text, src_chat=No
         tid = existing
     else:
         row = await db_fetchrow(
-            "INSERT INTO triggers (phrase, kind, file_id, content, src_chat, src_msg) "
-            "VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            "INSERT INTO triggers (phrase, kind, file_id, content, src_chat, src_msg, chat_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
             phrase,
             kind,
             file_id,
             text,
             src_chat,
             src_msg,
+            chat_id,
         )
         if row is None:
             return None
         tid = row["id"]
-    triggers[tid] = make_trigger(phrase, kind, file_id, text, src_chat, src_msg)
+    triggers[tid] = make_trigger(phrase, kind, file_id, text, src_chat, src_msg, chat_id)
     if pool is None:
         save_file()
     return tid
+
+
+async def migrate_legacy_triggers():
+    """Раньше триггеры были общими на все чаты. Теперь у каждого чата свои: старые копируем в каждый чат из списка."""
+    legacy = [t for t in triggers.values() if t.get("chat_id") is None]
+    if not legacy or not allowed_chats:
+        return
+    for i in [i for i, t in triggers.items() if t.get("chat_id") is None]:
+        await storage_del_trigger(i)
+    for chat_id in list(allowed_chats):
+        for t in legacy:
+            await storage_set_trigger(
+                t["phrase"], t["kind"], t["file_id"], t["text"], t.get("src_chat"), t.get("src_msg"), chat_id
+            )
+    log.info("общие триггеры (%d) скопированы в каждый чат (%d)", len(legacy), len(allowed_chats))
 
 
 async def storage_del_trigger(trigger_id: int) -> bool:
@@ -538,8 +616,11 @@ def is_num(token: str) -> bool:
 
 
 def is_top(game, key: str) -> bool:
-    """Топ: постоянный (/top) или на эту игру (/vtop)."""
-    return key in perm_tops or key in game["vtops"]
+    """Топ: постоянный (/top, находим и по ID после смены ника) или на эту игру (/vtop)."""
+    if key in perm_tops or key in game["vtops"]:
+        return True
+    uid = key_uid(key)
+    return bool(uid and uid in perm_top_uids)
 
 
 def fmt_user(username) -> str:
@@ -648,9 +729,18 @@ def debt_mark(key: str) -> str:
 
 async def sync_identity(user):
     """Привязывает долги и чёрный список к ID человека и обновляет его текущий ник в подписях."""
-    if not debts and not blacklist:
+    if not debts and not blacklist and not perm_tops:
         return
     key, label = user_key_label(user)
+    top_key = perm_top_uids.get(user.id)
+    if top_key and top_key in perm_tops:
+        if perm_tops[top_key] != label:
+            perm_tops[top_key] = label
+            spawn(db_exec("UPDATE tops SET label = $2 WHERE user_key = $1", top_key, label))
+    elif key in perm_tops:  # топ добавлен по нику — привязываем к ID
+        perm_top_uids[user.id] = key
+        perm_tops[key] = label
+        spawn(db_exec("UPDATE tops SET user_id = $2, label = $3 WHERE user_key = $1", key, user.id, label))
     for did, d in debts.items():
         if d.get("uid") == user.id or (d.get("uid") is None and d["key"] == key):
             if d.get("uid") != user.id or d["label"] != label:
@@ -1171,12 +1261,13 @@ async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat, msg = update.effective_chat, update.effective_message
     if not await require_bot_admin(update):
         return
-    t = target_from(update, context)
+    t, _ = target_and_rest(update, context)
     if not t:
-        await msg.reply_text("Использование: /top @юзер (или ответом на сообщение игрока)")
+        await msg.reply_text("Использование: /top @юзер (или ID, или ответом на сообщение игрока)")
         return
-    key, label = t
-    ok = await storage_add_top(key, label)
+    key, label, uid = t
+    key = perm_top_uids.get(uid) or key  # уже топ под старым ником — обновляем ту же запись
+    ok = await storage_add_top(key, label, uid)
     text = f"⭐ {label} теперь топ на постоянной основе."
     if not ok:
         text += "\n⚠️ Не удалось сохранить в базу, после перезапуска топ пропадёт."
@@ -1187,14 +1278,16 @@ async def cmd_untop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat, msg = update.effective_chat, update.effective_message
     if not await require_bot_admin(update):
         return
-    t = target_from(update, context)
+    t, _ = target_and_rest(update, context)
     if not t:
-        await msg.reply_text("Использование: /untop @юзер (или ответом на сообщение игрока)")
+        await msg.reply_text("Использование: /untop @юзер (или ID, или ответом на сообщение игрока)")
         return
-    key, label = t
+    key, label, uid = t
     game = games.get(chat.id)
     if game:
         game["vtops"].discard(key)
+    if key not in perm_tops:
+        key = perm_top_uids.get(uid or key_uid(key), key)
     if key not in perm_tops:
         await msg.reply_text(f"{label} не в списке постоянных топов.", parse_mode=ParseMode.HTML)
         return
@@ -1217,6 +1310,11 @@ async def cmd_tops(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------- должники и чёрный список (только админы бота)
+
+def actor(update: Update) -> str:
+    u = update.effective_user
+    return user_key_label(u)[1] if u else "админ"
+
 
 def target_and_rest(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """(ключ, подпись, ID или None) и остаток аргументов: «@юзер текст», «ID текст» или ответом на сообщение."""
@@ -1377,6 +1475,8 @@ TRIGGER_USAGE = (
     "• ответьте на сообщение (стикер, фото, гифку, текст…) командой /atrigger слово — "
     "бот спросит, отправлять его от лица бота или пересланным\n"
     "• /atrigger слово | текст — простой текстовый ответ от лица бота\n"
+    "У каждого чата свои триггеры: в группе команда добавляет триггер этой группе, "
+    "в личке бот спросит, для какого чата.\n"
     "Фраза может состоять из нескольких слов. Триггер срабатывает, только когда сообщение "
     "целиком совпадает с фразой (регистр букв не важен)."
 )
@@ -1415,7 +1515,8 @@ def trigger_mode_name(t) -> str:
 
 def trigger_saved_text(tid: int) -> str:
     t = triggers[tid]
-    text = f"✅ Триггер №{tid}: «{html.escape(t['phrase'])}» → {trigger_mode_name(t)}"
+    title = html.escape(allowed_chats.get(t.get("chat_id"), "?"))
+    text = f"✅ Триггер №{tid} в чате «{title}»: «{html.escape(t['phrase'])}» → {trigger_mode_name(t)}"
     text += "\nСрабатывает, когда сообщение целиком совпадает с фразой (регистр не важен)."
     if t.get("src_msg"):
         text += (
@@ -1425,9 +1526,43 @@ def trigger_saved_text(tid: int) -> str:
     return text
 
 
+def chat_question(token: int, p: dict):
+    """Шаг 1 (только в личке): для какого чата триггер."""
+    rows = [
+        [InlineKeyboardButton(f"💬 {title[:40]}", callback_data=f"tg:{token}:c{cid}")]
+        for cid, title in list(allowed_chats.items())[:50]
+    ]
+    rows.append([InlineKeyboardButton("✖️ Отмена", callback_data=f"tg:{token}:cancel")])
+    text = (
+        f"Для какого чата триггер «{html.escape(p['phrase'])}»?\n"
+        "У каждого чата свои триггеры: в других чатах он срабатывать не будет."
+    )
+    return text, InlineKeyboardMarkup(rows)
+
+
+def mode_question(token: int, p: dict):
+    """Шаг 2: как отправлять — от лица бота или пересланным."""
+    row = []
+    if p["content"] is not None:
+        row.append(InlineKeyboardButton("📤 От лица бота", callback_data=f"tg:{token}:bot"))
+    row.append(InlineKeyboardButton("↪️ Пересланное", callback_data=f"tg:{token}:fwd"))
+    kb = InlineKeyboardMarkup([row, [InlineKeyboardButton("✖️ Отмена", callback_data=f"tg:{token}:cancel")]])
+    title = html.escape(allowed_chats.get(p.get("chat_id"), "?"))
+    text = (
+        f"Чат «{title}». Как отправлять триггер «{html.escape(p['phrase'])}»?\n\n"
+        "📤 <b>От лица бота</b> — бот пришлёт копию, без пометки «Переслано» "
+        "(премиум-эффекты не сохраняются).\n"
+        "↪️ <b>Пересланное</b> — бот перешлёт исходное сообщение целиком "
+        "(сохраняются премиум-стикеры и эмодзи)."
+    )
+    if p["content"] is None:
+        text += "\n\nЭто сообщение нельзя отправить копией, доступна только пересылка."
+    return text, kb
+
+
 async def cmd_atrigger(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global trigger_seq
-    msg = update.effective_message
+    msg, chat = update.effective_message, update.effective_chat
     if not await require_bot_admin(update):
         return
     first = (msg.text or "").split(None, 1)
@@ -1441,46 +1576,30 @@ async def cmd_atrigger(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Фраза должна быть от 2 до 100 символов.")
         return
     r = msg.reply_to_message
-
-    if not r:
-        if not inline:
-            await msg.reply_text(TRIGGER_USAGE)
-            return
-        # текст прямо в команде — выбирать нечего, это сообщение от лица бота
-        tid = await storage_set_trigger(phrase, "text", None, html.escape(inline))
+    target = None if chat.type == ChatType.PRIVATE else chat.id  # в группе триггер принадлежит этой группе
+    if not r and not inline:
+        await msg.reply_text(TRIGGER_USAGE)
+        return
+    if not r and target is not None:
+        # текст прямо в команде, выбирать нечего: это сообщение от лица бота
+        tid = await storage_set_trigger(phrase, "text", None, html.escape(inline), chat_id=target)
         if tid is None:
             await msg.reply_text("⚠️ Не удалось сохранить в базу, попробуйте ещё раз.")
             return
         await msg.reply_text(trigger_saved_text(tid), parse_mode=ParseMode.HTML)
         return
-
-    # ответ на сообщение: спрашиваем, как отправлять
     now = time.monotonic()
     for k in [k for k, v in pending_triggers.items() if now - v["ts"] > 900]:
         del pending_triggers[k]
     trigger_seq += 1
-    content = extract_content(r)  # None, если это сообщение нельзя отправить копией
-    pending_triggers[trigger_seq] = {
-        "phrase": phrase,
-        "content": content,
-        "src_chat": r.chat.id,
-        "src_msg": r.message_id,
-        "ts": now,
-    }
-    row = []
-    if content is not None:
-        row.append(InlineKeyboardButton("📤 От лица бота", callback_data=f"tg:{trigger_seq}:bot"))
-    row.append(InlineKeyboardButton("↪️ Пересланное", callback_data=f"tg:{trigger_seq}:fwd"))
-    kb = InlineKeyboardMarkup([row, [InlineKeyboardButton("✖️ Отмена", callback_data=f"tg:{trigger_seq}:cancel")]])
-    text = (
-        f"Как отправлять триггер «{html.escape(phrase)}»?\n\n"
-        "📤 <b>От лица бота</b> — бот пришлёт копию, без пометки «Переслано» "
-        "(премиум-эффекты не сохраняются).\n"
-        "↪️ <b>Пересланное</b> — бот перешлёт исходное сообщение целиком "
-        "(сохраняются премиум-стикеры и эмодзи)."
-    )
-    if content is None:
-        text += "\n\nЭто сообщение нельзя отправить копией, доступна только пересылка."
+    if r:
+        p = {"phrase": phrase, "content": extract_content(r), "src_chat": r.chat.id, "src_msg": r.message_id,
+             "chat_id": target, "fixed": False, "ts": now}
+    else:  # текст из команды в личке: после выбора чата сохраняем сразу
+        p = {"phrase": phrase, "content": ("text", None, html.escape(inline)), "src_chat": None, "src_msg": None,
+             "chat_id": None, "fixed": True, "ts": now}
+    pending_triggers[trigger_seq] = p
+    text, kb = mode_question(trigger_seq, p) if target is not None else chat_question(trigger_seq, p)
     await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
@@ -1489,7 +1608,7 @@ async def on_trigger_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_bot_admin(q.from_user):
         await q.answer("Только для админов бота.", show_alert=True)
         return
-    m = re.fullmatch(r"tg:(\d+):(bot|fwd|cancel)", q.data or "")
+    m = re.fullmatch(r"tg:(\d+):(bot|fwd|cancel|c-?\d+)", q.data or "")
     if not m:
         await q.answer()
         return
@@ -1507,6 +1626,29 @@ async def on_trigger_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await q.edit_message_text("Отменено.")
         return
+    if action.startswith("c"):  # выбран чат
+        cid = int(action[1:])
+        if cid not in allowed_chats:
+            await q.answer("Этого чата нет в списке бота.", show_alert=True)
+            return
+        p["chat_id"] = cid
+        if p["fixed"]:
+            kind, file_id, text = p["content"]
+            tid = await storage_set_trigger(p["phrase"], kind, file_id, text, chat_id=cid)
+            if tid is None:
+                await q.answer("Не удалось сохранить в базу, попробуйте ещё раз.", show_alert=True)
+                return
+            pending_triggers.pop(token, None)
+            await q.answer("Готово")
+            await q.edit_message_text(trigger_saved_text(tid), parse_mode=ParseMode.HTML)
+            return
+        text, kb = mode_question(token, p)
+        await q.answer()
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+    if p.get("chat_id") is None:
+        await q.answer("Сначала выберите чат.", show_alert=True)
+        return
     if action == "bot":
         if p["content"] is None:
             await q.answer("Это сообщение нельзя отправить копией. Выберите пересылку.", show_alert=True)
@@ -1516,7 +1658,7 @@ async def on_trigger_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         kind, file_id, text = p["content"] or ("forward", None, None)
         src_chat, src_msg = p["src_chat"], p["src_msg"]
-    tid = await storage_set_trigger(p["phrase"], kind, file_id, text, src_chat, src_msg)
+    tid = await storage_set_trigger(p["phrase"], kind, file_id, text, src_chat, src_msg, p["chat_id"])
     if tid is None:
         await q.answer("Не удалось сохранить в базу, попробуйте ещё раз.", show_alert=True)
         return
@@ -1526,41 +1668,61 @@ async def on_trigger_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_triggers(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
+    msg, chat = update.effective_message, update.effective_chat
     if not await require_bot_admin(update):
         return
-    if not triggers:
-        await msg.reply_text("Триггеров нет. Добавить: /atrigger слово (ответом на сообщение)")
+    private = chat.type == ChatType.PRIVATE
+    line = lambda i, t: f"№{i} — «{html.escape(t['phrase'])}» → {trigger_mode_name(t)}"
+    if private:  # в личке — по всем чатам, сгруппировано
+        blocks = []
+        for cid, title in allowed_chats.items():
+            items = [(i, t) for i, t in sorted(triggers.items()) if t.get("chat_id") == cid]
+            if items:
+                blocks.append(f"💬 <b>{html.escape(title)}</b>\n" + "\n".join(line(i, t) for i, t in items))
+        text = "🔔 Триггеры по чатам:\n\n" + "\n\n".join(blocks) if blocks else ""
+    else:
+        items = [(i, t) for i, t in sorted(triggers.items()) if t.get("chat_id") == chat.id]
+        text = "🔔 Триггеры этого чата:\n" + "\n".join(line(i, t) for i, t in items) if items else ""
+    if not text:
+        await msg.reply_text(
+            "Триггеров нет. Добавить: /atrigger слово (ответом на сообщение)"
+            + ("" if private else " — триггер появится в этом чате.")
+        )
         return
-    lines = [
-        f"№{i} — «{html.escape(t['phrase'])}» → {trigger_mode_name(t)}"
-        for i, t in sorted(triggers.items())
-    ]
-    text = "🔔 Триггеры:\n" + "\n".join(lines)
     if len(text) > 3900:
         text = text[:3900] + "\n…"
     await msg.reply_text(text + "\n\nУдалить: /dtrigger номер", parse_mode=ParseMode.HTML)
 
 
 async def cmd_dtrigger(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
+    msg, chat = update.effective_message, update.effective_chat
     if not await require_bot_admin(update):
         return
+    private = chat.type == ChatType.PRIVATE
     first = (msg.text or "").split(None, 1)
     raw = first[1].strip() if len(first) > 1 else ""
     if not raw:
         await msg.reply_text("Использование: /dtrigger номер (или сама фраза). Список: /triggers")
         return
-    if is_num(raw) and int(raw) in triggers:
+    mine = lambda t: private or t.get("chat_id") == chat.id  # в группе видны только триггеры этой группы
+    tid = None
+    if is_num(raw) and int(raw) in triggers and mine(triggers[int(raw)]):
         tid = int(raw)
     else:
-        tid = next((i for i, t in triggers.items() if t["phrase"] == raw.lower()), None)
+        found = [i for i, t in triggers.items() if t["phrase"] == raw.lower() and mine(t)]
+        if len(found) > 1:
+            await msg.reply_text("Такая фраза есть в нескольких чатах. Удалите по номеру: "
+                                 + ", ".join(f"№{i}" for i in found) + " (список: /triggers)")
+            return
+        if found:
+            tid = found[0]
     if tid is None:
         await msg.reply_text("Такого триггера нет. Смотрите /triggers")
         return
-    phrase = triggers[tid]["phrase"]
+    t = triggers[tid]
+    title = html.escape(allowed_chats.get(t.get("chat_id"), "?"))
     ok = await storage_del_trigger(tid)
-    text = f"🗑 Триггер №{tid} удалён: «{html.escape(phrase)}»"
+    text = f"🗑 Триггер №{tid} удалён (чат «{title}»): «{html.escape(t['phrase'])}»"
     if not ok:
         text += "\n⚠️ Не удалось удалить из базы."
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
@@ -1618,7 +1780,7 @@ async def on_trigger(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # строгое совпадение: всё сообщение целиком равно фразе, регистр букв не важен
     norm = text.strip().lower()
     for tid, t in triggers.items():
-        if t["phrase"] == norm:
+        if t.get("chat_id") == chat_id and t["phrase"] == norm:
             now = time.monotonic()
             if now - trigger_last.get((chat_id, tid), -1e9) < TRIGGER_COOLDOWN:
                 return
@@ -1630,6 +1792,7 @@ async def on_trigger(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------- защитник: ссылки, бан, мут, предупреждения
 
 LINK_RX = re.compile(r"(https?://|www\.|(?:t|telegram)\.me/)", re.IGNORECASE)
+SPAM_MENTIONS, SPAM_LINKS, SPAM_TAGS = 5, 3, 8  # порог антиспама: упоминаний / ссылок / хэштегов в одном сообщении
 DURATION_RX = re.compile(r"(\d+)(мин|min|м|m|ч|h|д|d|н|w)")
 DURATION_UNITS = {
     "мин": 60, "min": 60, "м": 60, "m": 60,
@@ -1788,24 +1951,47 @@ async def violation(bot, msg, chat_id: int, user, label: str, reason: str, threa
         raise ApplicationHandlerStop
     text = await apply_warn(bot, chat_id, user.id, label, reason)
     await notice(bot, chat_id, text, thread)
+    await log_event(bot, chat_id, f"{text}{snippet(msg)}")
     raise ApplicationHandlerStop
 
 
 async def on_moderation(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Проверка каждого сообщения в разрешённых чатах: стоп-слова и ссылки."""
+    """Каждое сообщение в разрешённых чатах: каналы, @admin, стоп-слова, ссылки, медиа, длина, алфавиты, повторы."""
     msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
-    if not msg or not user or user.is_bot or user.id == 777000:
+    if not msg:
+        return
+    bot = context.bot
+    thread = msg.message_thread_id if msg.is_topic_message else None
+
+    # сообщения от имени каналов (кроме привязанного канала и анонимных админов)
+    if chat.id in allowed_chats and msg.sender_chat and msg.sender_chat.id != chat.id:
+        if setting(chat.id, "no_channels") and not msg.is_automatic_forward:
+            try:
+                await msg.delete()
+                await notice(bot, chat.id, "🚫 Сообщения от имени каналов запрещены.", thread)
+                await log_event(
+                    bot, chat.id,
+                    f"📣 Удалено сообщение от имени канала «{html.escape(msg.sender_chat.title or '')}»{snippet(msg)}",
+                )
+            except Exception as e:
+                log.warning("не удалось удалить сообщение канала: %s", e)
+            raise ApplicationHandlerStop
+
+    if not user or user.is_bot or user.id == 777000:
         return
     if chat.id not in allowed_chats or msg.sender_chat:
         return
-    bot = context.bot
     await track_user(user)  # ник -> ID для /ban @юзер; привязка к долгам и чёрному списку
-    await check_name_change(bot, chat.id, user, msg.message_thread_id if msg.is_topic_message else None)
+    await check_name_change(bot, chat.id, user, thread)
     text = msg.text or msg.caption or ""
     if text.startswith("/"):
         return
     label = user_key_label(user)[1]
-    thread = msg.message_thread_id if msg.is_topic_message else None
+    edited = update.edited_message is not None
+
+    # @admin
+    if setting(chat.id, "call_admin") and ADMIN_CALL_RX.search(text):
+        await call_admins(bot, chat, msg, user)
 
     # стоп-слова
     words = stopwords.get(chat.id)
@@ -1820,6 +2006,50 @@ async def on_moderation(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if setting(chat.id, "antilink") and has_link(msg) and not link_allowed(chat.id, user):
         if not await is_exempt(bot, chat.id, user):
             await violation(bot, msg, chat.id, user, label, "ссылки запрещены", thread)
+
+    # медиа
+    blocked = setting(chat.id, "media_block")
+    if blocked:
+        hit = [k for k in media_kinds(msg) if k in blocked]
+        if hit and not await is_exempt(bot, chat.id, user):
+            names = ", ".join(MEDIA_NAMES[k].lower() for k in hit)
+            await soft_violation(bot, msg, chat.id, user, label, f"запрещено: {names}", thread)
+
+    # длина сообщения
+    maxlen = setting(chat.id, "maxlen")
+    if maxlen and len(text) > maxlen and not await is_exempt(bot, chat.id, user):
+        await soft_violation(bot, msg, chat.id, user, label, f"слишком длинное сообщение ({len(text)} > {maxlen})", thread)
+
+    # алфавиты
+    for k in setting(chat.id, "alpha_block"):
+        if k in ALPHA_RX and ALPHA_RX[k].search(text):
+            if not await is_exempt(bot, chat.id, user):
+                await soft_violation(bot, msg, chat.id, user, label, f"запрещён алфавит: {ALPHABETS[k][0].lower()}", thread)
+            break
+
+    # антиспам: массовые упоминания, много ссылок или хэштегов в одном сообщении
+    if setting(chat.id, "antispam") and text:
+        ents = list(msg.entities or ()) + list(msg.caption_entities or ())
+        n_men = max(sum(1 for e in ents if e.type in ("mention", "text_mention")), len(re.findall(r"@\w{3,}", text)))
+        n_tag = max(sum(1 for e in ents if e.type == "hashtag"), len(re.findall(r"#\w+", text)))
+        n_url = 0 if link_allowed(chat.id, user) else max(
+            sum(1 for e in ents if e.type in ("url", "text_link")), len(LINK_RX.findall(text))
+        )
+        if (n_men >= SPAM_MENTIONS or n_tag >= SPAM_TAGS or n_url >= SPAM_LINKS) and not await is_exempt(bot, chat.id, user):
+            await soft_violation(bot, msg, chat.id, user, label, "похоже на спам", thread)
+
+    # повторяющиеся сообщения
+    limit = setting(chat.id, "repeat")
+    if limit and text.strip() and not edited:
+        norm = re.sub(r"\s+", " ", text.strip().lower())
+        dq = repeat_log.setdefault((chat.id, user.id), deque())
+        now = time.monotonic()
+        while dq and now - dq[0][0] > REPEAT_WINDOW:
+            dq.popleft()
+        dq.append((now, norm))
+        if sum(1 for _, t in dq if t == norm) >= limit and not await is_exempt(bot, chat.id, user):
+            dq.pop()
+            await soft_violation(bot, msg, chat.id, user, label, "повтор сообщения", thread)
 
 
 # ---------- команды (админы чата и админы бота, в разрешённых чатах)
@@ -1893,6 +2123,7 @@ async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if reason:
         text += f"\nПричина: {html.escape(reason)}"
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
+    await log_event(context.bot, chat_id, text.replace("забанен", "забанен админом " + actor(update), 1))
 
 
 @admin_only
@@ -1909,6 +2140,7 @@ async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fail(msg, e)
         return
     await msg.reply_text(f"✅ {label} разбанен.", parse_mode=ParseMode.HTML)
+    await log_event(context.bot, chat_id, f"✅ {label} разбанен админом {actor(update)}.")
 
 
 @admin_only
@@ -1932,6 +2164,7 @@ async def cmd_kick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if rest:
         text += f"\nПричина: {html.escape(' '.join(rest))}"
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
+    await log_event(context.bot, chat_id, f"{text}\nАдмин: {actor(update)}")
 
 
 @admin_only
@@ -1956,6 +2189,7 @@ async def cmd_mute(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if reason:
         text += f"\nПричина: {html.escape(reason)}"
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
+    await log_event(context.bot, chat_id, f"{text}\nАдмин: {actor(update)}")
 
 
 @admin_only
@@ -1972,6 +2206,7 @@ async def cmd_unmute(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await fail(msg, e)
         return
     await msg.reply_text(f"🔈 {label} снова может писать.", parse_mode=ParseMode.HTML)
+    await log_event(context.bot, chat_id, f"🔈 {label} размучен админом {actor(update)}.")
 
 
 @admin_only
@@ -1988,6 +2223,7 @@ async def cmd_warn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reason = html.escape(" ".join(rest).strip()) or "нарушение правил"
     text = await apply_warn(context.bot, chat_id, uid, label, reason)
     await msg.reply_text(text, parse_mode=ParseMode.HTML)
+    await log_event(context.bot, chat_id, f"{text}\nАдмин: {actor(update)}")
 
 
 @admin_only
@@ -2407,27 +2643,41 @@ def footer(c: int, back=None) -> list:
 def chat_summary(chat_id: int) -> str:
     s = lambda n: setting(chat_id, n)
     people = len(set(link_allow.get(chat_id, {}).values()))
+    extra = [
+        name for name, on in (
+            ("приветствие", s("welcome_on")), ("прощание", s("bye_on")), ("правила", bool(s("rules_text"))),
+            ("капча", s("captcha")), ("медиа", bool(s("media_block"))), ("алфавиты", bool(s("alpha_block"))),
+            ("длина", bool(s("maxlen"))), ("повторы", bool(s("repeat"))), ("@admin", s("call_admin")),
+            ("одобрение", s("join_mode")), ("служебные", s("del_service")), ("бот-страж", s("bot_guard")),
+            ("каналы", s("no_channels")), ("журнал", bool(s("log_chat"))), ("антиспам", s("antispam")), ("повтор. сообщение", s("rm_on")),
+        ) if on
+    ]
     return (
         f"🔗 Запрет ссылок: {onoff(s('antilink'))} (разрешено людям: {people})\n"
         f"🌙 Ночной режим: {onoff(s('night'))} ({s('night_start')}–{s('night_end')}, {html.escape(str(s('tz')))})\n"
         f"⚠️ Предупреждения: {s('warn_limit')} → мут на {fmt_duration(s('warn_mute_h') * 3600)}\n"
         f"🔤 Запрещённых слов: {len(stopwords.get(chat_id, []))}\n"
-        f"🔄 Смена ника: {onoff(s('nickwatch'))}"
+        f"🔄 Смена ника: {onoff(s('nickwatch'))}\n"
+        f"🧩 Ещё включено: {', '.join(extra) if extra else 'ничего'}"
     )
 
 
 def main_menu(chat_id: int):
     c = chat_id
+    s = lambda n: setting(c, n)
     text = (
         f"⚙️ <b>Группа: {cfg_title(c)}</b>\n\n{chat_summary(c)}\n\n"
         "Выберите один из параметров, который вы хотите изменить."
     )
+    media_n, alpha_n = len(s("media_block")), len(s("alpha_block"))
     rows = [
-        [btn(f"🔗 Ссылки {mark(setting(c, 'antilink'))}", f"cfg:{c}:lk"),
-         btn(f"🌙 Ночной режим {mark(setting(c, 'night'))}", f"cfg:{c}:nm")],
-        [btn("⚠️ Предупреждения", f"cfg:{c}:wm"), btn("🔤 Запрещённые слова", f"cfg:{c}:wd")],
+        [btn("📜 Правила", f"cfg:{c}:rl"), btn(f"🔗 Ссылки {mark(s('antilink'))}", f"cfg:{c}:lk")],
+        [btn(f"💬 Приветствие {mark(s('welcome_on'))}", f"cfg:{c}:wc"), btn(f"👋 Прощание {mark(s('bye_on'))}", f"cfg:{c}:bw")],
+        [btn(f"🧠 Капча {mark(s('captcha'))}", f"cfg:{c}:cp"), btn("📸 Медиа" + (f" ({media_n})" if media_n else ""), f"cfg:{c}:md")],
+        [btn("🔤 Запрещённые слова", f"cfg:{c}:wd"), btn("🔠 Алфавиты" + (f" ({alpha_n})" if alpha_n else ""), f"cfg:{c}:ab")],
+        [btn("⚠️ Предупреждения", f"cfg:{c}:wm"), btn(f"🌙 Ночной режим {mark(s('night'))}", f"cfg:{c}:nm")],
         [btn("🔓 Разрешения", f"cfg:{c}:fr"), btn("👥 Пользователи", f"cfg:{c}:um")],
-        [btn(f"🔄 Смена ника {mark(setting(c, 'nickwatch'))}", f"cfg:{c}:nk"), btn("💬 Другой чат", "cfg:0:chats")],
+        [btn(f"🔄 Смена ника {mark(s('nickwatch'))}", f"cfg:{c}:nk"), btn("💬 Другой чат", "cfg:0:chats")],
         [btn("✅ Закрыть", f"cfg:{c}:close"), btn("▶️ Другие", f"cfg:{c}:more")],
     ]
     return text, InlineKeyboardMarkup(rows)
@@ -2435,9 +2685,15 @@ def main_menu(chat_id: int):
 
 def more_menu(chat_id: int):
     c = chat_id
+    s = lambda n: setting(c, n)
     rows = [
-        [btn("📖 Команды защитника", f"cfg:{c}:cm")],
-        [btn("🏷 Теги и должности", f"cfg:{c}:tgs")],
+        [btn("📏 Длина сообщения", f"cfg:{c}:ml"), btn("👯 Дубли", f"cfg:{c}:rp")],
+        [btn(f"🆘 @Admin {mark(s('call_admin'))}", f"cfg:{c}:ca"), btn(f"📨 Режим одобрения {mark(s('join_mode'))}", f"cfg:{c}:jm")],
+        [btn(f"🗑 Служебные {mark(s('del_service'))}", f"cfg:{c}:sv"), btn(f"🕵️ Бот-страж {mark(s('bot_guard'))}", f"cfg:{c}:bg")],
+        [btn(f"📣 Каналы {mark(s('no_channels'))}", f"cfg:{c}:nc"), btn("📋 Канал событий", f"cfg:{c}:lg")],
+        [btn(f"🧨 Антиспам {mark(s('antispam'))}", f"cfg:{c}:as"), btn("💾 Резервная копия", f"cfg:{c}:bk")],
+        [btn(f"🔁 Повтор. сообщение {mark(s('rm_on'))}", f"cfg:{c}:rc")],
+        [btn("📖 Команды", f"cfg:{c}:cm"), btn("🏷 Теги", f"cfg:{c}:tgs")],
         footer(c, "menu"),
     ]
     return f"▶️ <b>Другие параметры: {cfg_title(c)}</b>\n\nВыберите один из параметров.", InlineKeyboardMarkup(rows)
@@ -2582,6 +2838,8 @@ def commands_menu(chat_id: int):
         "🔤 /addword, /delword, /words\n"
         "🏷 /tag, /untag, /admintag, /unadmintag\n"
         "🔎 /who @юзер — кто это: ID и прошлые ники\n"
+        "💾 /backup — копия настроек чата (придёт в личку), /restore — восстановить (ответом на файл)\n"
+        "📜 /rules — правила чата (для всех), 🆘 /report — позвать админов (если включено)\n"
         "⚙️ /settings — это меню\n\n"
         "@юзер работает, если бот уже видел сообщения человека; иначе ответьте командой на его сообщение или укажите ID."
     )
@@ -2597,6 +2855,559 @@ def tags_menu(chat_id: int):
         "Текст до 16 символов, без эмодзи. Можно ответом на сообщение."
     )
     return text, InlineKeyboardMarkup([footer(chat_id, "more")])
+
+
+# ---------- новые разделы настроек
+
+SIMPLE_TOGGLES = {
+    "ca": ("call_admin", "🆘 @Admin",
+           "Если участник напишет @admin (или ответит командой /report), бот упомянет всех админов чата и даст "
+           "ссылку на сообщение. Не чаще раза в минуту."),
+    "jm": ("join_mode", "📨 Режим одобрения",
+           "Для чатов, куда вступают по заявке. Бот присылает заявку админам (в канал событий, если он подключён, "
+           "иначе в чат) с кнопками «Принять» и «Отклонить». Люди из чёрного списка отклоняются автоматически.\n"
+           "Боту нужно право «Приглашать пользователей»."),
+    "sv": ("del_service", "🗑 Удаление служебных сообщений",
+           "Бот удаляет служебные сообщения «вступил» и «вышел» (нужно право «Удалять сообщения»)."),
+    "bg": ("bot_guard", "🕵️ Бот-страж",
+           "Если бота в чат добавит не админ, бот-страж его исключит."),
+    "nc": ("no_channels", "📣 Управление каналами",
+           "Удаляет сообщения, отправленные от имени каналов (кроме привязанного к чату канала)."),
+    "as": ("antispam", "🧨 Антиспам",
+           f"Удаляет сообщение, где {SPAM_MENTIONS}+ упоминаний (@ник), {SPAM_LINKS}+ ссылок или {SPAM_TAGS}+ хэштегов. "
+           "Типичный признак рекламной рассылки. Админы не ограничиваются, а люди из «Разрешений» не считаются за ссылки."),
+}
+MAXLEN_PRESETS = [0, 300, 500, 1000, 2000]
+REPEAT_PRESETS = [0, 2, 3]
+CAPTCHA_MINUTES = [1, 3, 5, 10]
+WELCOME_DEL = [(0, "не удалять"), (60, "через 1 мин"), (300, "через 5 мин")]
+
+
+def kb_rows(rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(rows)
+
+
+def simple_menu(chat_id: int, act: str):
+    key, title, desc = SIMPLE_TOGGLES[act]
+    on = setting(chat_id, key)
+    rows = [[btn(f"{title}: {onoff(on)}", f"cfg:{chat_id}:t_{act}")], footer(chat_id, "more")]
+    return f"{title}\nСейчас: {onoff(on)}\n\n{desc}", kb_rows(rows)
+
+
+def rules_menu(chat_id: int):
+    c, t = chat_id, setting(chat_id, "rules_text")
+    text = "📜 <b>Правила</b>\n\n" + (html.escape(t[:900]) if t else "Правила не заданы.") + \
+        "\n\nУчастники видят их по команде /rules."
+    rows = [[btn("✏️ Изменить текст", f"cfg:{c}:rle")]]
+    if t:
+        rows.append([btn("🗑 Очистить", f"cfg:{c}:rlc")])
+    rows.append(footer(c, "menu"))
+    return text, kb_rows(rows)
+
+
+TPL_MEDIA_TYPES = ("photo", "animation", "video", "document", "sticker")
+TPL_ACT = {"welcome": "wc", "bye": "bw", "rm": "rc"}  # какое сообщение -> код действия в меню
+TPL_BY_ACT = {v: k for k, v in TPL_ACT.items()}
+TPL_TITLES = {"welcome": "💬 Приветствие", "bye": "👋 Прощание", "rm": "🔁 Повторяющееся сообщение"}
+RM_INTERVALS = (15, 30, 60, 180, 360, 720, 1440)  # минуты между повторами
+BUTTONS_HELP = (
+    "🔠 Отправьте URL-кнопки.\n"
+    "Каждая строка — один ряд. Формат: <code>Название - https://адрес</code>\n"
+    "Несколько кнопок в одном ряду разделяйте <code>&amp;&amp;</code>:\n"
+    "<code>Сайт - https://example.com &amp;&amp; Канал - https://t.me/name</code>\n"
+    "Не больше 8 рядов и 3 кнопок в ряду."
+)
+
+
+def norm_url(u: str):
+    u = u.strip()
+    if re.fullmatch(r"(?:https?|tg)://\S+", u, re.IGNORECASE):
+        return u
+    if re.fullmatch(r"(?:t|telegram)\.me/\S+", u, re.IGNORECASE):
+        return "https://" + u
+    if re.fullmatch(r"[\w-]+(?:\.[\w-]+)+(?:/\S*)?", u):
+        return "https://" + u
+    if u.startswith("@") and re.fullmatch(r"@\w{4,32}", u):
+        return "https://t.me/" + u[1:]
+    return None
+
+
+def parse_buttons(text: str):
+    """Строки «Название - ссылка», в одном ряду через «&&». -> (ряды, None) или (None, текст ошибки)."""
+    rows = []
+    for line in text.strip().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        row = []
+        for part in line.split("&&"):
+            part = part.strip()
+            m = re.fullmatch(r"(.{1,40}?)\s+[-–—]\s+(\S+)", part)
+            if not m:
+                return None, f"Не понял «{part[:40]}». Формат: Название - https://адрес"
+            url = norm_url(m.group(2))
+            if not url:
+                return None, f"Некорректная ссылка: {m.group(2)[:60]}"
+            row.append({"t": m.group(1).strip(), "u": url})
+        if len(row) > 3:
+            return None, "В одном ряду не больше 3 кнопок."
+        rows.append(row)
+    if not rows:
+        return None, "Нет ни одной кнопки."
+    if len(rows) > 8:
+        return None, "Не больше 8 рядов кнопок."
+    return rows, None
+
+
+def buttons_markup(rows):
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(b["t"], url=b["u"]) for b in row] for row in rows]
+    )
+
+
+def tpl_text_for(chat_id: int, kind: str, user) -> str:
+    raw = setting(chat_id, f"{kind}_text") or ""
+    if user is None:  # сообщение без адресата (повторяющееся): подставляется только {чат}
+        s = html.escape(raw).replace("{чат}", cfg_title(chat_id))
+        return re.sub(r"\{(?:имя|ник|id)\}", "", s)
+    return fill_template(raw, user, chat_id)
+
+
+CAPTION_TYPES = ("photo", "animation", "video", "document")  # у этих типов может быть подпись
+ABOVE_TYPES = ("photo", "animation", "video")  # у этих подпись можно поставить над медиа
+
+
+async def send_media(bot, dest, media: dict, **kw):
+    method = {
+        "photo": bot.send_photo, "animation": bot.send_animation,
+        "video": bot.send_video, "document": bot.send_document, "sticker": bot.send_sticker,
+    }[media["type"]]
+    return await method(dest, **{media["type"]: media["file_id"]}, **kw)
+
+
+def parse_topic(text: str):
+    """Тема форума по ссылке на тему/сообщение в ней или по номеру. -> (номер темы или None=общая, ошибка)."""
+    t = text.strip()
+    if t.lower() in ("общая", "общий", "general", "0", "нет", "сбросить"):
+        return None, None
+    m = re.search(r"t\.me/(?:c/\d+|[A-Za-z]\w{3,})/(\d+)/(\d+)", t)  # сообщение внутри темы: …/тема/сообщение
+    if m:
+        return int(m.group(1)), None
+    m = re.search(r"t\.me/(?:c/\d+|[A-Za-z]\w{3,})/(\d+)(?:[?\s]|$)", t)  # ссылка на саму тему
+    if m:
+        return int(m.group(1)), None
+    if re.fullmatch(r"\d{1,10}", t):
+        return int(t), None
+    return None, "Не понял. Пришлите ссылку на тему или на любое сообщение в ней (или номер темы, или «общая»)."
+
+
+async def send_template(bot, chat_id: int, kind: str, user, to=None, thread=None):
+    """Отправляет сообщение-шаблон (текст + медиа + URL-кнопки). Возвращает отправленное сообщение или None."""
+    dest = to if to is not None else chat_id
+    if to is None and setting(chat_id, f"{kind}_thread"):
+        thread = setting(chat_id, f"{kind}_thread")  # тема, выбранная в настройках
+    below = bool(setting(chat_id, f"{kind}_below"))  # «медиа под текстом»
+    text = tpl_text_for(chat_id, kind, user)
+    media = setting(chat_id, f"{kind}_media")
+    markup = buttons_markup(setting(chat_id, f"{kind}_buttons") or [])
+    if not text and not media:
+        return None
+
+    async def go(th):
+        if media:
+            mt = media["type"]
+            if mt in CAPTION_TYPES and len(text) <= 1000:  # подпись к медиа ограничена 1024 символами
+                kw = dict(caption=text or None, parse_mode=ParseMode.HTML, reply_markup=markup, message_thread_id=th)
+                if below and text and mt in ABOVE_TYPES:
+                    kw["show_caption_above_media"] = True
+                return await send_media(bot, dest, media, **kw)
+            if not text:  # только медиа (например, стикер): кнопки идут с ним
+                return await send_media(bot, dest, media, reply_markup=markup, message_thread_id=th)
+            if below:  # стикер или длинный текст, медиа под текстом
+                m = await bot.send_message(dest, text, parse_mode=ParseMode.HTML, reply_markup=markup, message_thread_id=th)
+                await send_media(bot, dest, media, message_thread_id=th)
+                return m
+            await send_media(bot, dest, media, message_thread_id=th)
+        return await bot.send_message(dest, text, parse_mode=ParseMode.HTML, reply_markup=markup, message_thread_id=th)
+
+    try:
+        return await go(thread)
+    except Exception as e:
+        if thread and "thread" in str(e).lower():  # выбранной темы нет — публикуем в общей
+            log.warning("тема %s не найдена, отправляю без темы: %s", thread, e)
+            return await go(None)
+        raise
+
+
+async def preview_template(bot, chat_id: int, kind: str, what: str, user):
+    """Просмотр частей шаблона в личке. -> (получилось, подпись для всплывающего ответа)."""
+    text = tpl_text_for(chat_id, kind, user)
+    media = setting(chat_id, f"{kind}_media")
+    rows = setting(chat_id, f"{kind}_buttons") or []
+    try:
+        if what == "pf":
+            m = await send_template(bot, chat_id, kind, user, to=user.id)
+            return (True, "Отправил в личку ⬇️") if m else (False, "Сообщение пустое: добавьте текст или медиа.")
+        if what == "pt":
+            if not text:
+                return False, "Текст не задан."
+            await bot.send_message(user.id, text, parse_mode=ParseMode.HTML)
+        elif what == "pm":
+            if not media:
+                return False, "Медиа не задано."
+            await send_media(bot, user.id, media)
+        elif what == "pb":
+            if not rows:
+                return False, "URL-кнопок нет."
+            await bot.send_message(user.id, "Так выглядят кнопки:", reply_markup=buttons_markup(rows))
+        return True, "Отправил в личку ⬇️"
+    except Exception as e:
+        log.warning("не удалось отправить просмотр: %s", e)
+        return False, "Не получилось отправить. Откройте бота в личке и нажмите Start."
+
+
+def tpl_page(chat_id: int, kind: str):
+    """Общая часть страницы настройки сообщения: статус и кнопки «Текст / Медиа / URL-кнопки» с просмотром."""
+    c, act, title = chat_id, TPL_ACT[kind], TPL_TITLES[kind]
+    on = setting(c, f"{kind}_on")
+    has_t, has_m, has_b = (bool(setting(c, f"{kind}_text")), bool(setting(c, f"{kind}_media")),
+                           bool(setting(c, f"{kind}_buttons")))
+    below, th = bool(setting(c, f"{kind}_below")), setting(c, f"{kind}_thread")
+    text = (
+        f"<b>{title}</b>\nСейчас: {onoff(on)}\n\n"
+        f"📄 Текст {mark(has_t)}\n📸 Медиа {mark(has_m)}\n🔠 URL-кнопки {mark(has_b)}\n"
+        f"🖼 Медиа под текстом {mark(below)}\n🗂 Тема: {f'№{th}' if th else 'как есть (общая или та, где человек зашёл)'}\n\n"
+        + html.escape(setting(c, f"{kind}_text") or "") + "\n\n"
+        "В тексте можно использовать: {имя} {ник} {чат} {id}"
+    )
+    rows = [
+        [btn(f"{title}: {onoff(on)}", f"cfg:{c}:{act}t")],
+        [btn("📄 Текст", f"cfg:{c}:{act}e"), btn("👀 Просмотр", f"cfg:{c}:{act}pt")],
+        [btn("📸 Медиа", f"cfg:{c}:{act}m"), btn("👀 Просмотр", f"cfg:{c}:{act}pm")],
+        [btn("🔠 URL-кнопки", f"cfg:{c}:{act}b"), btn("👀 Просмотр", f"cfg:{c}:{act}pb")],
+        [btn(f"🖼 Медиа под текстом {mark(below)}", f"cfg:{c}:{act}u")],
+        [btn("🗑 Убрать медиа", f"cfg:{c}:{act}dm"), btn("🗑 Убрать кнопки", f"cfg:{c}:{act}db")],
+        [btn("👀 Полный предпросмотр", f"cfg:{c}:{act}pf")],
+        [btn("🗂 Выбрать тему", f"cfg:{c}:{act}th")],
+    ]
+    return text, rows
+
+
+def greet_menu(chat_id: int, kind: str):
+    c = chat_id
+    text, rows = tpl_page(c, kind)
+    if kind == "welcome":
+        text += "\nЕсли включена капча, приветствие отправляется после её прохождения."
+        cur = setting(c, "welcome_del")
+        rows.append([btn(("✓ " if v == cur else "") + name, f"cfg:{c}:wcd:{v}") for v, name in WELCOME_DEL])
+        text += "\nУдалять приветствие: " + dict(WELCOME_DEL).get(cur, str(cur))
+    rows.append(footer(c, "menu"))
+    return text, kb_rows(rows)
+
+
+def rc_menu(chat_id: int):
+    """Повторяющееся сообщение: бот сам публикует его в чате с заданным интервалом."""
+    c = chat_id
+    text, rows = tpl_page(c, "rm")
+    cur, dele = setting(c, "rm_every"), setting(c, "rm_del")
+    text += (
+        f"\n\nИнтервал: каждые {fmt_duration(cur * 60)}\n"
+        f"Удалять предыдущее при новой публикации: {onoff(dele)}\n"
+        "В ночной режим (когда чат закрыт) сообщение не публикуется."
+    )
+    if not (setting(c, "rm_text") or setting(c, "rm_media")):
+        text += "\n\n⚠️ Добавьте текст или медиа, иначе публиковать нечего."
+    btns = [btn(("✓ " if m == cur else "") + fmt_duration(m * 60), f"cfg:{c}:rcs:{m}") for m in RM_INTERVALS]
+    rows.append(btns[:4])
+    rows.append(btns[4:])
+    rows.append([btn(f"🗑 Удалять предыдущее: {mark(dele)}", f"cfg:{c}:rcx")])
+    rows.append([btn("📤 Опубликовать сейчас", f"cfg:{c}:rcn")])
+    rows.append(footer(c, "more"))
+    return text, kb_rows(rows)
+
+
+rm_retry_at: dict[int, float] = {}
+
+
+async def rm_send(bot, chat_id: int) -> bool:
+    """Публикует повторяющееся сообщение (и удаляет прошлую публикацию, если так настроено)."""
+    if not (setting(chat_id, "rm_text") or setting(chat_id, "rm_media")):
+        return False
+    old = setting(chat_id, "rm_last_msg")
+    if setting(chat_id, "rm_del") and old:
+        try:
+            await bot.delete_message(chat_id, old)
+        except Exception:
+            pass
+    m = await send_template(bot, chat_id, "rm", None)
+    if not m:
+        return False
+    chat_settings.setdefault(chat_id, {}).update(rm_last=time.time(), rm_last_msg=m.message_id)
+    await storage_save_cfg(chat_id)
+    return True
+
+
+async def rm_loop(bot):
+    """Каждые 30 секунд смотрит, не пора ли опубликовать повторяющееся сообщение."""
+    while True:
+        await asyncio.sleep(30)
+        now = time.time()
+        for chat_id in list(allowed_chats):
+            if not setting(chat_id, "rm_on") or setting(chat_id, "night_locked"):
+                continue
+            if now < rm_retry_at.get(chat_id, 0):
+                continue
+            if now - (setting(chat_id, "rm_last") or 0) < setting(chat_id, "rm_every") * 60:
+                continue
+            try:
+                await rm_send(bot, chat_id)
+            except Exception as e:
+                log.warning("повторяющееся сообщение в чате %s: %s", chat_id, e)
+                rm_retry_at[chat_id] = now + 1800  # не долбим API: повтор через 30 минут
+
+
+async def on_private_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Админ прислал в личке медиа для приветствия, прощания или повторяющегося сообщения."""
+    msg, user = update.effective_message, update.effective_user
+    st = dm_input.get(user.id)
+    if not st or not st["action"].endswith("_media"):
+        return
+    if time.monotonic() - st["ts"] > 600:
+        dm_input.pop(user.id, None)
+        return
+    chat_id, action = st["chat_id"], st["action"]
+    if not await can_manage(context.bot, chat_id, user):
+        dm_input.pop(user.id, None)
+        return
+    content = extract_content(msg)
+    if not content or content[0] not in TPL_MEDIA_TYPES:
+        await msg.reply_text("Нужно фото, гифка, видео, файл или стикер. Попробуйте ещё раз или напишите «отмена».")
+        return
+    await storage_set_setting(chat_id, action, {"type": content[0], "file_id": content[1]})
+    dm_input.pop(user.id, None)
+    mtext, markup = VIEW_AFTER_INPUT.get(action, welcome_menu)(chat_id)
+    await msg.reply_text("✅ Медиа сохранено.\n\n" + mtext, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+def welcome_menu(chat_id: int):
+    return greet_menu(chat_id, "welcome")
+
+
+def bye_menu(chat_id: int):
+    return greet_menu(chat_id, "bye")
+
+
+def captcha_menu(chat_id: int):
+    c, on, cur = chat_id, setting(chat_id, "captcha"), setting(chat_id, "captcha_min")
+    text = (
+        f"🧠 <b>Капча</b>\nСейчас: {onoff(on)}\n\n"
+        "Новичок получает мут и кнопку «Я не бот». Не нажал за отведённое время — исключается "
+        "(вернуться по ссылке может). Админы капчу не проходят.\n"
+        "Боту нужно право «Блокировать пользователей». Если права нет, капча пропускается."
+    )
+    rows = [
+        [btn(f"Капча: {onoff(on)}", f"cfg:{c}:cpt")],
+        [btn(("✓ " if m == cur else "") + f"{m} мин", f"cfg:{c}:cpm:{m}") for m in CAPTCHA_MINUTES],
+        footer(c, "menu"),
+    ]
+    return text, kb_rows(rows)
+
+
+def media_menu(chat_id: int):
+    c, blocked = chat_id, set(setting(chat_id, "media_block"))
+    rows, row = [], []
+    for i, (k, name) in enumerate(MEDIA_KINDS):
+        row.append(btn(("⛔ " if k in blocked else "✅ ") + name, f"cfg:{c}:mdt:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(footer(c, "menu"))
+    text = (
+        "📸 <b>Медиа</b>\n⛔ — запрещено (сообщение удаляется), ✅ — разрешено.\n"
+        "Админы не ограничиваются. Нужно право «Удалять сообщения»."
+    )
+    return text, kb_rows(rows)
+
+
+def alpha_menu(chat_id: int):
+    c, blocked = chat_id, set(setting(chat_id, "alpha_block"))
+    rows, row = [], []
+    for i, k in enumerate(ALPHA_KEYS):
+        row.append(btn(("⛔ " if k in blocked else "✅ ") + ALPHABETS[k][0], f"cfg:{c}:abt:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(footer(c, "menu"))
+    text = (
+        "🔠 <b>Алфавиты</b>\n⛔ — сообщения с буквами этого алфавита удаляются, ✅ — разрешены.\n"
+        "Полезно против спама на арабском, китайском и т. п."
+    )
+    return text, kb_rows(rows)
+
+
+def maxlen_menu(chat_id: int):
+    c, cur = chat_id, setting(chat_id, "maxlen")
+    rows = [[btn(("✓ " if v == cur else "") + ("выкл" if v == 0 else str(v)), f"cfg:{c}:mls:{v}") for v in MAXLEN_PRESETS],
+            footer(c, "more")]
+    text = (
+        f"📏 <b>Длина сообщения</b>\nМаксимум символов: {cur or 'без ограничений'}\n\n"
+        "Более длинные сообщения удаляются (админы не ограничиваются)."
+    )
+    return text, kb_rows(rows)
+
+
+def repeat_menu(chat_id: int):
+    c, cur = chat_id, setting(chat_id, "repeat")
+    rows = [[btn(("✓ " if v == cur else "") + ("выкл" if v == 0 else f"{v} раза"), f"cfg:{c}:rps:{v}") for v in REPEAT_PRESETS],
+            footer(c, "more")]
+    text = (
+        f"🔁 <b>Повторяющиеся сообщения</b>\nУдалять, если один человек отправил одно и то же {cur or '—'}"
+        f"{' раза' if cur else ''} за {REPEAT_WINDOW // 60} мин.\n\nАдмины не ограничиваются."
+    )
+    return text, kb_rows(rows)
+
+
+def log_menu(chat_id: int):
+    c, target = chat_id, setting(chat_id, "log_chat")
+    text = (
+        "📋 <b>Канал событий</b>\n"
+        + (f"Подключён: <code>{target}</code>" if target else "Не подключён.")
+        + "\n\nСюда бот пишет баны, муты, предупреждения, удалённые сообщения, исключения по капче и заявки. "
+        "Добавьте бота админом в канал или группу и пришлите её ID (или @username)."
+    )
+    rows = [[btn("✏️ Указать чат", f"cfg:{c}:lge")]]
+    if target:
+        rows.append([btn("🚫 Отключить", f"cfg:{c}:lgc")])
+    rows.append(footer(c, "more"))
+    return text, kb_rows(rows)
+
+
+def ask_input(chat_id: int, user_id: int, action: str, prompt: str, back: str):
+    dm_input[user_id] = {"chat_id": chat_id, "action": action, "ts": time.monotonic()}
+    return prompt + "\n(или «отмена»)", back
+
+
+async def cfg_extra(chat_id: int, action: str, arg, user):
+    """Новые разделы меню. -> функция-страница, кортеж (текст вопроса, куда «назад») или None."""
+    c = chat_id
+
+    async def flip(key):
+        await storage_set_setting(c, key, not setting(c, key))
+
+    async def put(key, value):
+        await storage_set_setting(c, key, value)
+
+    if action == "bk":
+        return backup_menu
+    if action == "rl":
+        return rules_menu
+    if action == "rle":
+        return ask_input(c, user.id, "rules_text", "✏️ Отправьте текст правил одним сообщением.", "rl")
+    if action == "rlc":
+        await put("rules_text", "")
+        return rules_menu
+    for act, kind, view in (("wc", "welcome", welcome_menu), ("bw", "bye", bye_menu), ("rc", "rm", rc_menu)):
+        if action == act:
+            return view
+        if action == act + "t":
+            await flip(f"{kind}_on")
+            if kind == "rm" and setting(c, "rm_on"):  # первая публикация — через один интервал
+                await put("rm_last", time.time())
+            return view
+        if action == act + "e":
+            return ask_input(
+                c, user.id, f"{kind}_text",
+                "✏️ Отправьте новый текст. Можно использовать {имя} {ник} {чат} {id}.", act,
+            )
+        if action == act + "m":
+            return ask_input(c, user.id, f"{kind}_media", "📸 Отправьте фото, гифку, видео, файл или стикер.", act)
+        if action == act + "b":
+            return ask_input(c, user.id, f"{kind}_buttons", BUTTONS_HELP, act)
+        if action == act + "u":
+            await flip(f"{kind}_below")
+            return view
+        if action == act + "th":
+            return ask_input(
+                c, user.id, f"{kind}_thread",
+                "🗂 Отправьте ссылку на тему форума (или на любое сообщение в ней): удерживайте сообщение → "
+                "«Копировать ссылку». Можно прислать номер темы. «общая» — вернуть общую тему.", act,
+            )
+        if action == act + "dm":
+            await put(f"{kind}_media", None)
+            return view
+        if action == act + "db":
+            await put(f"{kind}_buttons", [])
+            return view
+    if action == "rcs" and arg is not None and int(arg) in RM_INTERVALS:
+        await put("rm_every", int(arg))
+        return rc_menu
+    if action == "rcx":
+        await flip("rm_del")
+        return rc_menu
+    if action == "wcd" and arg is not None and int(arg) in dict(WELCOME_DEL):
+        await put("welcome_del", int(arg))
+        return welcome_menu
+    if action == "cp":
+        return captcha_menu
+    if action == "cpt":
+        await flip("captcha")
+        return captcha_menu
+    if action == "cpm" and arg is not None and int(arg) in CAPTCHA_MINUTES:
+        await put("captcha_min", int(arg))
+        return captcha_menu
+    if action == "md":
+        return media_menu
+    if action == "mdt" and arg is not None and int(arg) < len(MEDIA_KINDS):
+        k = MEDIA_KINDS[int(arg)][0]
+        cur = list(setting(c, "media_block"))
+        await put("media_block", [x for x in cur if x != k] if k in cur else cur + [k])
+        return media_menu
+    if action == "ab":
+        return alpha_menu
+    if action == "abt" and arg is not None and int(arg) < len(ALPHA_KEYS):
+        k = ALPHA_KEYS[int(arg)]
+        cur = list(setting(c, "alpha_block"))
+        await put("alpha_block", [x for x in cur if x != k] if k in cur else cur + [k])
+        return alpha_menu
+    if action == "ml":
+        return maxlen_menu
+    if action == "mls" and arg is not None and int(arg) in MAXLEN_PRESETS:
+        await put("maxlen", int(arg))
+        return maxlen_menu
+    if action == "rp":
+        return repeat_menu
+    if action == "rps" and arg is not None and int(arg) in REPEAT_PRESETS:
+        await put("repeat", int(arg))
+        return repeat_menu
+    if action == "lg":
+        return log_menu
+    if action == "lge":
+        return ask_input(c, user.id, "logchat", "✏️ Пришлите ID чата или канала (например -1001234567890) либо @username.", "lg")
+    if action == "lgc":
+        await put("log_chat", None)
+        return log_menu
+    if action in SIMPLE_TOGGLES:
+        return lambda cid, a=action: simple_menu(cid, a)
+    if action.startswith("t_") and action[2:] in SIMPLE_TOGGLES:
+        await flip(SIMPLE_TOGGLES[action[2:]][0])
+        return lambda cid, a=action[2:]: simple_menu(cid, a)
+    return None
+
+
+# какую страницу показать после ответа админа в личке
+VIEW_AFTER_INPUT = {
+    "addword": words_menu, "nighttime": night_menu, "tz": night_menu,
+    "welcome_text": welcome_menu, "bye_text": bye_menu, "rules_text": rules_menu, "logchat": log_menu,
+    "rm_text": rc_menu, "welcome_buttons": welcome_menu, "bye_buttons": bye_menu, "rm_buttons": rc_menu,
+    "welcome_media": welcome_menu, "bye_media": bye_menu, "rm_media": rc_menu,
+    "welcome_thread": welcome_menu, "bye_thread": bye_menu, "rm_thread": rc_menu,
+}
 
 
 async def can_manage(bot, chat_id: int, user) -> bool:
@@ -2668,6 +3479,32 @@ async def on_cfg(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.delete()
         except Exception:
             await show_menu(q, "Настройки закрыты. Открыть снова: /settings", None)
+        return
+
+    if action == "bkd":  # скачать копию настроек этого чата (файл придёт в личку)
+        try:
+            await send_json(
+                bot, user.id, snapshot_chat(chat_id), backup_filename("chat"),
+                f"💾 Копия настроек чата «{allowed_chats.get(chat_id, chat_id)}»",
+            )
+            await q.answer("Файл отправлен ниже ⬇️")
+        except Exception as e:
+            log.warning("не удалось отправить копию настроек: %s", e)
+            await q.answer("Не удалось отправить файл.", show_alert=True)
+        return
+
+    pm = re.fullmatch(r"(wc|bw|rc)(pt|pm|pb|pf)", action)
+    if pm:  # просмотр шаблона: присылаем в личку
+        ok, info = await preview_template(bot, chat_id, TPL_BY_ACT[pm.group(1)], pm.group(2), user)
+        await q.answer(info, show_alert=not ok)
+        return
+    if action == "rcn":  # опубликовать повторяющееся сообщение сейчас
+        try:
+            ok = await rm_send(bot, chat_id)
+            await q.answer("Опубликовано." if ok else "Нечего публиковать: добавьте текст или медиа.", show_alert=not ok)
+        except Exception as e:
+            log.warning("не удалось опубликовать: %s", e)
+            await q.answer("Не получилось опубликовать: проверьте права бота в чате.", show_alert=True)
         return
 
     note = None
@@ -2769,8 +3606,16 @@ async def on_cfg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "tgs":
         view = tags_menu
     elif action != "menu":
-        await q.answer()
-        return
+        res = await cfg_extra(chat_id, action, arg, user)
+        if res is None:
+            await q.answer()
+            return
+        if isinstance(res, tuple):  # вопрос админу: ответ придёт сообщением в личке
+            prompt, back = res
+            await q.answer()
+            await show_menu(q, prompt, InlineKeyboardMarkup([[btn("◀️ Назад", f"cfg:{chat_id}:{back}")]]))
+            return
+        view = res
 
     text, markup = view(chat_id)
     if note:
@@ -2798,6 +3643,9 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dm_input.pop(user.id, None)
         return
     note = None
+    if action.endswith("_media"):
+        await msg.reply_text("Пришлите фото, гифку, видео или файл (или напишите «отмена»).")
+        return
     if action == "addword":
         word = text.lower()
         if not 2 <= len(word) <= 50:
@@ -2818,17 +3666,851 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("Не знаю такой пояс. Примеры: Europe/Moscow, Asia/Tashkent, UTC+5. Или «отмена».")
             return
         await storage_set_setting(chat_id, "tz", norm_tz(text))
+    elif action in ("welcome_thread", "bye_thread", "rm_thread"):
+        th, err = parse_topic(text)
+        if err:
+            await msg.reply_text(err + "\nПопробуйте ещё раз или напишите «отмена».")
+            return
+        await storage_set_setting(chat_id, action, th)
+    elif action in ("welcome_buttons", "bye_buttons", "rm_buttons"):
+        rows, err = parse_buttons(text)
+        if err:
+            await msg.reply_text(err + "\nПопробуйте ещё раз или напишите «отмена».")
+            return
+        await storage_set_setting(chat_id, action, rows)
+    elif action in ("welcome_text", "bye_text", "rules_text", "rm_text"):
+        if not 1 <= len(text) <= 1500:
+            await msg.reply_text("Нужно от 1 до 1500 символов. Попробуйте ещё раз или напишите «отмена».")
+            return
+        await storage_set_setting(chat_id, action, text)
+    elif action == "logchat":
+        target = int(text) if re.fullmatch(r"-?\d+", text) else text
+        try:
+            target_chat = await context.bot.get_chat(target)
+            await context.bot.send_message(
+                target_chat.id, f"✅ Журнал событий чата «{allowed_chats.get(chat_id, chat_id)}» подключён сюда."
+            )
+        except Exception as e:
+            await msg.reply_text(
+                f"Не получилось: {e}\nДобавьте бота админом в этот чат или канал и пришлите ID снова (или «отмена»)."
+            )
+            return
+        await storage_set_setting(chat_id, "log_chat", target_chat.id)
     dm_input.pop(user.id, None)
     if action in ("nighttime", "tz"):
         try:
             await night_check(context.bot, chat_id)
         except Exception as e:
             note = f"Не удалось закрыть/открыть чат: {e}"
-    view = words_menu if action == "addword" else night_menu
+    view = VIEW_AFTER_INPUT.get(action, night_menu)
     mtext, markup = view(chat_id)
     if note:
         mtext += f"\n\n⚠️ {html.escape(note)}"
     await msg.reply_text("✅ Готово.\n\n" + mtext, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+# ---------------------------------------------------------------- журнал, новички, капча, фильтры, @admin, заявки
+
+MEDIA_KINDS = [
+    ("sticker", "Стикеры"), ("animation", "GIF"), ("photo", "Фото"), ("video", "Видео"),
+    ("voice", "Голосовые"), ("video_note", "Кружки"), ("document", "Файлы"), ("audio", "Аудио"),
+    ("poll", "Опросы"), ("forward", "Пересылки"),
+]
+MEDIA_NAMES = dict(MEDIA_KINDS)
+ALPHABETS = {
+    "arabic": ("Арабский", r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]"),
+    "cjk": ("Китайский/японский", r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF]"),
+    "hangul": ("Корейский", r"[\u1100-\u11FF\uAC00-\uD7AF]"),
+    "hebrew": ("Иврит", r"[\u0590-\u05FF]"),
+    "thai": ("Тайский", r"[\u0E00-\u0E7F]"),
+    "devanagari": ("Деванагари", r"[\u0900-\u097F]"),
+}
+ALPHA_KEYS = list(ALPHABETS)
+ALPHA_RX = {k: re.compile(v[1]) for k, v in ALPHABETS.items()}
+ADMIN_CALL_RX = re.compile(r"(?<!\w)@admins?(?!\w)", re.IGNORECASE)
+REPEAT_WINDOW = 120  # секунд: за это время одинаковые сообщения считаются повторами
+
+
+def mention(user_id: int, name: str) -> str:
+    return f'<a href="tg://user?id={user_id}">{html.escape(name)}</a>'
+
+
+def snippet(msg) -> str:
+    t = (msg.text or msg.caption or "").strip()
+    return f"\n<code>{html.escape(t[:100])}</code>" if t else ""
+
+
+async def log_event(bot, chat_id: int, text: str):
+    """Запись в канал событий (если он подключён в настройках)."""
+    target = setting(chat_id, "log_chat")
+    if not target:
+        return
+    try:
+        await bot.send_message(
+            target, f"📋 <b>{cfg_title(chat_id)}</b>\n{text}", parse_mode=ParseMode.HTML
+        )
+    except Exception as e:
+        log.warning("не удалось записать в журнал событий: %s", e)
+
+
+async def soft_violation(bot, msg, chat_id: int, user, label: str, reason: str, thread=None):
+    """Нарушение без предупреждения: сообщение удаляется, в чат короткое уведомление."""
+    try:
+        await msg.delete()
+    except Exception as e:
+        log.warning("не удалось удалить сообщение (нужно право «Удалять сообщения»): %s", e)
+        raise ApplicationHandlerStop
+    await notice(bot, chat_id, f"🚫 {label}: {reason}.", thread)
+    await log_event(bot, chat_id, f"🚫 Удалено ({reason}) у {label}{snippet(msg)}")
+    raise ApplicationHandlerStop
+
+
+def media_kinds(msg) -> set:
+    kinds = set()
+    if msg.sticker:
+        kinds.add("sticker")
+    if msg.animation:
+        kinds.add("animation")
+    elif msg.document:  # гифка приходит и как animation, и как document
+        kinds.add("document")
+    if msg.photo:
+        kinds.add("photo")
+    if msg.video:
+        kinds.add("video")
+    if msg.voice:
+        kinds.add("voice")
+    if msg.video_note:
+        kinds.add("video_note")
+    if msg.audio:
+        kinds.add("audio")
+    if msg.poll:
+        kinds.add("poll")
+    forwarded = getattr(msg, "forward_origin", None) or getattr(msg, "forward_date", None)
+    if forwarded and not msg.is_automatic_forward:
+        kinds.add("forward")
+    return kinds
+
+
+# ---------- приветствие, прощание, правила
+
+def fill_template(text: str, user, chat_id: int) -> str:
+    """Подставляет {имя} {ник} {чат} {id}; остальной текст экранируется."""
+    s = html.escape(text)
+    nick = ("@" + user.username) if user.username else html.escape(user.full_name)
+    return (
+        s.replace("{имя}", mention(user.id, user.full_name))
+        .replace("{ник}", nick)
+        .replace("{чат}", cfg_title(chat_id))
+        .replace("{id}", str(user.id))
+    )
+
+
+async def send_welcome(bot, chat_id: int, user, thread=None):
+    if not setting(chat_id, "welcome_on"):
+        return
+    try:
+        m = await send_template(bot, chat_id, "welcome", user, thread=thread)
+        delay = setting(chat_id, "welcome_del")
+        if m and delay:
+            spawn(delete_later(bot, chat_id, m.message_id, delay))
+    except Exception as e:
+        log.warning("не удалось отправить приветствие: %s", e)
+
+
+async def cmd_rules(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/rules — правила чата (для всех участников)."""
+    chat, msg = update.effective_chat, update.effective_message
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP) or chat.id not in allowed_chats:
+        return
+    text = setting(chat.id, "rules_text")
+    if not text:
+        return
+    await msg.reply_text("📜 <b>Правила чата</b>\n\n" + html.escape(text), parse_mode=ParseMode.HTML)
+
+
+# ---------- капча
+
+async def kick_user(bot, chat_id: int, uid: int):
+    await bot.ban_chat_member(chat_id, uid)
+    await bot.unban_chat_member(chat_id, uid)  # выгнан, но может вернуться
+
+
+async def captcha_timeout(bot, chat_id: int, uid: int, delay: float):
+    await asyncio.sleep(delay)
+    p = captcha_pending.pop((chat_id, uid), None)
+    if not p:
+        return
+    silent_left.add((chat_id, uid))
+    try:
+        await kick_user(bot, chat_id, uid)
+    except Exception as e:
+        log.warning("не удалось исключить не прошедшего капчу: %s", e)
+    try:
+        await bot.delete_message(chat_id, p["msg_id"])
+    except Exception:
+        pass
+    await log_event(bot, chat_id, f"🧠 Капча не пройдена: {mention(uid, p['name'])} исключён.")
+
+
+async def start_captcha(bot, chat_id: int, user, thread=None) -> bool:
+    minutes = setting(chat_id, "captcha_min")
+    secs = minutes * 60
+    try:  # мут с запасом: если бот перезапустится, ограничение само снимется
+        await do_mute(bot, chat_id, user.id, secs + 60)
+    except Exception as e:
+        log.warning("капча: не удалось ограничить новичка (нужны права админа): %s", e)
+        return False
+    kb = InlineKeyboardMarkup([[btn("✅ Я не бот", f"cap:{chat_id}:{user.id}")]])
+    try:
+        m = await bot.send_message(
+            chat_id,
+            f"👋 {mention(user.id, user.full_name)}, нажмите кнопку в течение {minutes} мин., "
+            "иначе вы будете исключены из чата.",
+            parse_mode=ParseMode.HTML, reply_markup=kb, message_thread_id=thread,
+        )
+    except Exception as e:
+        log.warning("капча: не удалось отправить сообщение: %s", e)
+        return False
+    task = asyncio.create_task(captcha_timeout(bot, chat_id, user.id, secs))
+    captcha_pending[(chat_id, user.id)] = {
+        "msg_id": m.message_id, "task": task, "thread": thread, "name": user.full_name,
+    }
+    return True
+
+
+async def on_captcha(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    m = re.fullmatch(r"cap:(-?\d+):(\d+)", q.data or "")
+    if not m:
+        await q.answer()
+        return
+    chat_id, uid = int(m.group(1)), int(m.group(2))
+    if q.from_user.id != uid:
+        await q.answer("Эта кнопка не для вас.", show_alert=True)
+        return
+    p = captcha_pending.pop((chat_id, uid), None)
+    if not p:
+        await q.answer("Время вышло или проверка уже пройдена.")
+        return
+    p["task"].cancel()
+    try:
+        await do_unmute(context.bot, chat_id, uid)
+    except Exception as e:
+        log.warning("капча: не удалось снять ограничение: %s", e)
+    await q.answer("Добро пожаловать!")
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    await send_welcome(context.bot, chat_id, q.from_user, p.get("thread"))
+
+
+# ---------- вход и выход участников
+
+async def on_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, chat = update.effective_message, update.effective_chat
+    if not msg or chat.id not in allowed_chats:
+        return
+    bot = context.bot
+    thread = msg.message_thread_id if msg.is_topic_message else None
+    for m in msg.new_chat_members or ():
+        if m.id == bot.id:
+            continue
+        if m.is_bot:  # бот-страж: ботов добавляют только админы
+            adder = msg.from_user
+            if setting(chat.id, "bot_guard") and adder and adder.id != m.id and not await is_exempt(bot, chat.id, adder):
+                try:
+                    await kick_user(bot, chat.id, m.id)
+                    await notice(bot, chat.id, f"🕵️ Бот {mention(m.id, m.full_name)} добавлен не админом и исключён.", thread)
+                    await log_event(bot, chat.id, f"🕵️ Исключён бот {mention(m.id, m.full_name)}, добавил {user_key_label(adder)[1]}")
+                except Exception as e:
+                    log.warning("бот-страж: не удалось исключить бота: %s", e)
+            continue
+        await track_user(m)
+        if setting(chat.id, "captcha") and not await is_exempt(bot, chat.id, m):
+            if await start_captcha(bot, chat.id, m, thread):
+                continue
+        await send_welcome(bot, chat.id, m, thread)
+    left = msg.left_chat_member
+    if left and left.id != bot.id and not left.is_bot:
+        p = captcha_pending.pop((chat.id, left.id), None)
+        if p:  # ушёл, не пройдя капчу
+            p["task"].cancel()
+            try:
+                await bot.delete_message(chat.id, p["msg_id"])
+            except Exception:
+                pass
+        elif (chat.id, left.id) in silent_left:
+            silent_left.discard((chat.id, left.id))
+        elif setting(chat.id, "bye_on"):
+            try:
+                await send_template(bot, chat.id, "bye", left, thread=thread)
+            except Exception as e:
+                log.warning("не удалось отправить прощание: %s", e)
+    if setting(chat.id, "del_service"):
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
+
+# ---------- @admin и /report
+
+def msg_link(chat, message_id: int):
+    if chat.username:
+        return f"https://t.me/{chat.username}/{message_id}"
+    cid = str(chat.id)
+    if cid.startswith("-100"):
+        return f"https://t.me/c/{cid[4:]}/{message_id}"
+    return None
+
+
+async def call_admins(bot, chat, msg, user, reason: str = ""):
+    now = time.monotonic()
+    if now - call_last.get(chat.id, -1e9) < 60:  # не чаще раза в минуту
+        return
+    call_last[chat.id] = now
+    try:
+        admins = await bot.get_chat_administrators(chat.id)
+    except Exception as e:
+        log.warning("не удалось получить список админов: %s", e)
+        return
+    mentions = "".join(
+        f'<a href="tg://user?id={a.user.id}">\u200b</a>' for a in admins if not a.user.is_bot
+    )
+    target = msg.reply_to_message or msg
+    link = msg_link(chat, target.message_id)
+    label = user_key_label(user)[1]
+    text = f"🚨 {label} зовёт админов"
+    if reason:
+        text += f": {html.escape(reason)}"
+    if link:
+        text += f'\n<a href="{link}">Перейти к сообщению</a>'
+    try:
+        await target.reply_text(text + mentions, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        log.warning("не удалось позвать админов: %s", e)
+        return
+    await log_event(bot, chat.id, f"🚨 {label} позвал админов" + (f": {html.escape(reason)}" if reason else "") + (f'\n<a href="{link}">Сообщение</a>' if link else ""))
+
+
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/report [причина] — позвать админов (ответом на сообщение нарушителя)."""
+    chat, msg, user = update.effective_chat, update.effective_message, update.effective_user
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP) or chat.id not in allowed_chats:
+        return
+    if not user or not setting(chat.id, "call_admin"):
+        return
+    await call_admins(context.bot, chat, msg, user, " ".join(context.args or []))
+
+
+# ---------- заявки на вступление (режим одобрения)
+
+async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    r = update.chat_join_request
+    chat, user, bot = r.chat, r.from_user, context.bot
+    if chat.id not in allowed_chats or not setting(chat.id, "join_mode"):
+        return
+    key, label = user_key_label(user)
+    if black_entry(key, user.id):
+        try:
+            await bot.decline_chat_join_request(chat.id, user.id)
+        except Exception as e:
+            log.warning("не удалось отклонить заявку: %s", e)
+        await log_event(bot, chat.id, f"📨 Заявка {label} отклонена автоматически: чёрный список.")
+        return
+    kb = InlineKeyboardMarkup([[
+        btn("✅ Принять", f"jr:ok:{chat.id}:{user.id}"),
+        btn("❌ Отклонить", f"jr:no:{chat.id}:{user.id}"),
+    ]])
+    text = f"📨 <b>Заявка на вступление</b>\n{cfg_title(chat.id)}\n{label} · ID <code>{user.id}</code>"
+    if getattr(r, "bio", None):
+        text += f"\nО себе: {html.escape(r.bio[:200])}"
+    for target in (setting(chat.id, "log_chat"), chat.id):
+        if not target:
+            continue
+        try:
+            await bot.send_message(target, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return
+        except Exception as e:
+            log.warning("не удалось отправить заявку в %s: %s", target, e)
+
+
+async def on_join_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    m = re.fullmatch(r"jr:(ok|no):(-?\d+):(\d+)", q.data or "")
+    if not m:
+        await q.answer()
+        return
+    ok, chat_id, uid = m.group(1) == "ok", int(m.group(2)), int(m.group(3))
+    if not await can_manage(context.bot, chat_id, q.from_user):
+        await q.answer("Решать могут только админы чата.", show_alert=True)
+        return
+    try:
+        if ok:
+            await context.bot.approve_chat_join_request(chat_id, uid)
+        else:
+            await context.bot.decline_chat_join_request(chat_id, uid)
+    except Exception as e:
+        await q.answer(f"Не вышло: {e}", show_alert=True)
+        return
+    who = re.sub("<[^>]+>", "", user_key_label(q.from_user)[1])
+    await q.answer()
+    await q.edit_message_text(f"{'✅ Принято' if ok else '❌ Отклонено'} ({who})\n\n{q.message.text or ''}")
+
+
+# ---------------------------------------------------------------- резервные копии
+
+BACKUP_FORMAT = "games-bot-backup"
+BACKUP_VERSION = 1
+AUTO_BACKUP = os.environ.get("AUTO_BACKUP", "1") != "0"  # ежедневная автокопия админам бота
+BACKUP_CHAT_ID = os.environ.get("BACKUP_CHAT_ID", "").strip()  # куда слать копии вместо личек (необязательно)
+_bt = re.fullmatch(r"(\d{1,2}):(\d{2})", os.environ.get("BACKUP_TIME", "04:00").strip())
+BACKUP_HM = (int(_bt.group(1)), int(_bt.group(2))) if _bt and int(_bt.group(1)) < 24 and int(_bt.group(2)) < 60 else (4, 0)
+CHAT_SKIP_KEYS = ("night_locked", "night_perms", "rm_last", "rm_last_msg")  # состояние ночного режима в копию не входит
+restore_pending: dict[int, dict] = {}
+restore_seq = 0
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def snapshot_full() -> dict:
+    """Все данные бота одним словарём (игры и временные данные в копию не входят)."""
+    top_uid = {k: u for u, k in perm_top_uids.items()}
+    return {
+        "format": BACKUP_FORMAT, "version": BACKUP_VERSION, "scope": "full", "created": now_iso(),
+        "chats": {str(k): v for k, v in allowed_chats.items()},
+        "tops": [{"key": k, "label": v, "uid": top_uid.get(k)} for k, v in perm_tops.items()],
+        "debts": [{"id": i, **d} for i, d in debts.items()],
+        "blacklist": [{"key": k, **e} for k, e in blacklist.items()],
+        "triggers": [{"id": i, **t} for i, t in triggers.items()],
+        "chat_settings": {str(c): dict(s) for c, s in chat_settings.items()},
+        "stopwords": {str(c): list(w) for c, w in stopwords.items()},
+        "link_allow": {str(c): dict(m) for c, m in link_allow.items()},
+        "warns": [[c, u, n] for (c, u), n in warns.items()],
+        "names": {str(u): r for u, r in known_names.items()},
+        "seen_users": dict(seen_users),
+    }
+
+
+def snapshot_chat(chat_id: int) -> dict:
+    """Настройки одного чата: можно восстановить в нём же или перенести в другой чат."""
+    st = {k: v for k, v in chat_settings.get(chat_id, {}).items() if k not in CHAT_SKIP_KEYS}
+    return {
+        "format": BACKUP_FORMAT, "version": BACKUP_VERSION, "scope": "chat", "created": now_iso(),
+        "chat_id": chat_id, "title": allowed_chats.get(chat_id, ""),
+        "settings": st,
+        "stopwords": list(stopwords.get(chat_id, [])),
+        "link_allow": dict(link_allow.get(chat_id, {})),
+        "triggers": [
+            {k: t[k] for k in ("phrase", "kind", "file_id", "text", "src_chat", "src_msg")}
+            for t in triggers.values() if t.get("chat_id") == chat_id
+        ],
+    }
+
+
+def parse_backup(raw: bytes):
+    """-> (данные, None) или (None, текст ошибки)."""
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, "Это не файл резервной копии (не читается как JSON)."
+    if not isinstance(d, dict) or d.get("format") != BACKUP_FORMAT:
+        return None, "Это не файл резервной копии этого бота."
+    if d.get("version") != BACKUP_VERSION:
+        return None, f"Версия копии ({d.get('version')}) не поддерживается."
+    if d.get("scope") not in ("full", "chat"):
+        return None, "Неизвестный тип копии."
+    return d, None
+
+
+def full_summary(d: dict) -> str:
+    n_words = sum(len(w) for w in d.get("stopwords", {}).values())
+    n_free = sum(len(set(m.values())) for m in d.get("link_allow", {}).values())
+    return (
+        f"📦 <b>Полная копия</b> от {html.escape(str(d.get('created', '?')))}\n"
+        f"Чатов: {len(d.get('chats', {}))} · настроек чатов: {len(d.get('chat_settings', {}))}\n"
+        f"Постоянных топов: {len(d.get('tops', []))} · долгов: {len(d.get('debts', []))} · "
+        f"в чёрном списке: {len(d.get('blacklist', []))}\n"
+        f"Триггеров: {len(d.get('triggers', []))} · стоп-слов: {n_words} · разрешений на ссылки: {n_free}\n"
+        f"Предупреждений: {len(d.get('warns', []))}"
+    )
+
+
+def chat_summary_of(d: dict, target: int) -> str:
+    n_free = len(set(d.get("link_allow", {}).values()))
+    return (
+        f"📦 <b>Копия настроек чата</b> «{html.escape(str(d.get('title', '')))}» от "
+        f"{html.escape(str(d.get('created', '?')))}\n"
+        f"Будет применена к чату: {html.escape(allowed_chats.get(target, str(target)))}\n"
+        f"Настроек: {len(d.get('settings', {}))} · стоп-слов: {len(d.get('stopwords', []))} · "
+        f"разрешений на ссылки: {n_free} · триггеров: {len(d.get('triggers', []))}"
+    )
+
+
+def apply_full(d: dict):
+    """Заменяет все данные в памяти данными из копии. Сначала всё разбирается, и только потом подменяется."""
+    new_chats = {int(k): str(v) for k, v in d.get("chats", {}).items()}
+    new_tops, new_top_uids = {}, {}
+    for t in d.get("tops", []):
+        new_tops[str(t["key"])] = str(t.get("label", ""))
+        if t.get("uid"):
+            new_top_uids[int(t["uid"])] = str(t["key"])
+    new_debts = {
+        int(x["id"]): {"key": x["key"], "label": x.get("label", ""), "title": x["title"], "uid": x.get("uid")}
+        for x in d.get("debts", [])
+    }
+    new_black = {
+        x["key"]: {"label": x.get("label", ""), "reason": x.get("reason", ""), "uid": x.get("uid")}
+        for x in d.get("blacklist", [])
+    }
+    new_trig = {
+        int(x["id"]): make_trigger(
+            x["phrase"], x["kind"], x.get("file_id"), x.get("text"), x.get("src_chat"), x.get("src_msg"), x.get("chat_id")
+        )
+        for x in d.get("triggers", [])
+    }
+    legacy = [t for t in new_trig.values() if t.get("chat_id") is None]  # копия старого формата: триггеры были общими
+    if legacy:
+        for i in [i for i, t in new_trig.items() if t.get("chat_id") is None]:
+            del new_trig[i]
+        nxt = max(new_trig, default=0) + 1
+        for cid in new_chats:
+            for t in legacy:
+                new_trig[nxt] = make_trigger(
+                    t["phrase"], t["kind"], t["file_id"], t["text"], t.get("src_chat"), t.get("src_msg"), cid
+                )
+                nxt += 1
+    new_cfg = {int(k): dict(v) for k, v in d.get("chat_settings", {}).items()}
+    new_words = {int(k): [str(w) for w in v] for k, v in d.get("stopwords", {}).items()}
+    new_free = {int(k): {str(a): str(b) for a, b in v.items()} for k, v in d.get("link_allow", {}).items()}
+    new_warns = {(int(c), int(u)): int(n) for c, u, n in d.get("warns", [])}
+    new_names = {
+        int(k): {"username": v.get("username"), "name": v.get("name", ""), "hist": list(v.get("hist", []))}
+        for k, v in d.get("names", {}).items()
+    }
+    new_seen = {str(k): int(v) for k, v in d.get("seen_users", {}).items()}
+    # состояние ночного режима берём живое: если чат сейчас закрыт ночью, бот должен суметь его открыть
+    for c, st in list(chat_settings.items()):
+        if st.get("night_locked"):
+            new_cfg.setdefault(c, {}).update(night_locked=True, night_perms=st.get("night_perms"))
+    for c, st in new_cfg.items():
+        if not st.get("night_locked"):
+            st.pop("night_locked", None)
+            st.pop("night_perms", None)
+    for target, new in (
+        (allowed_chats, new_chats), (perm_tops, new_tops), (perm_top_uids, new_top_uids), (debts, new_debts),
+        (blacklist, new_black), (triggers, new_trig), (chat_settings, new_cfg), (stopwords, new_words),
+        (link_allow, new_free), (warns, new_warns), (known_names, new_names), (seen_users, new_seen),
+    ):
+        target.clear()
+        target.update(new)
+
+
+def apply_chat(d: dict, chat_id: int):
+    st = {k: v for k, v in dict(d.get("settings", {})).items() if k not in CHAT_SKIP_KEYS}
+    live = chat_settings.get(chat_id, {})
+    st.update({k: live[k] for k in CHAT_SKIP_KEYS if k in live})
+    words = [str(w) for w in d.get("stopwords", [])]
+    free = {str(a): str(b) for a, b in dict(d.get("link_allow", {})).items()}
+    chat_settings[chat_id] = st
+    stopwords[chat_id] = words
+    link_allow[chat_id] = free
+    if "triggers" in d:  # в копиях старого формата триггеров нет — тогда триггеры чата не трогаем
+        for i in [i for i, t in triggers.items() if t.get("chat_id") == chat_id]:
+            del triggers[i]
+        nxt = max(triggers, default=0) + 1
+        for x in d["triggers"]:
+            triggers[nxt] = make_trigger(
+                x["phrase"], x["kind"], x.get("file_id"), x.get("text"), x.get("src_chat"), x.get("src_msg"), chat_id
+            )
+            nxt += 1
+
+
+async def storage_replace_all() -> bool:
+    """После полного восстановления: перезаписывает все таблицы данными из памяти (одной транзакцией)."""
+    if pool is None:
+        save_file()
+        return True
+    try:
+        async with pool.acquire() as c:
+            async with c.transaction():
+                for t in ("chats", "tops", "debts", "blacklist", "triggers", "link_allow", "stopwords",
+                          "chat_cfg", "warns", "seen_users", "user_names"):
+                    await c.execute(f"DELETE FROM {t}")
+                await c.executemany("INSERT INTO chats (chat_id, title) VALUES ($1, $2)", list(allowed_chats.items()))
+                top_uid = {k: u for u, k in perm_top_uids.items()}
+                await c.executemany(
+                    "INSERT INTO tops (user_key, label, user_id) VALUES ($1, $2, $3)",
+                    [(k, v, top_uid.get(k)) for k, v in perm_tops.items()],
+                )
+                await c.executemany(
+                    "INSERT INTO debts (id, user_key, label, title, user_id) VALUES ($1, $2, $3, $4, $5)",
+                    [(i, d["key"], d["label"], d["title"], d.get("uid")) for i, d in debts.items()],
+                )
+                await c.executemany(
+                    "INSERT INTO blacklist (user_key, label, reason, user_id) VALUES ($1, $2, $3, $4)",
+                    [(k, e["label"], e.get("reason", ""), e.get("uid")) for k, e in blacklist.items()],
+                )
+                await c.executemany(
+                    "INSERT INTO triggers (id, phrase, kind, file_id, content, src_chat, src_msg, chat_id) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    [(i, t["phrase"], t["kind"], t.get("file_id"), t.get("text"), t.get("src_chat"), t.get("src_msg"),
+                      t.get("chat_id")) for i, t in triggers.items()],
+                )
+                await c.executemany(
+                    "INSERT INTO link_allow (chat_id, user_key, label) VALUES ($1, $2, $3)",
+                    [(ch, k, lb) for ch, m in link_allow.items() for k, lb in m.items()],
+                )
+                await c.executemany(
+                    "INSERT INTO stopwords (chat_id, word) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    [(ch, w) for ch, ws in stopwords.items() for w in ws],
+                )
+                await c.executemany(
+                    "INSERT INTO chat_cfg (chat_id, data) VALUES ($1, $2)",
+                    [(ch, json.dumps(st, ensure_ascii=False)) for ch, st in chat_settings.items()],
+                )
+                await c.executemany(
+                    "INSERT INTO warns (chat_id, user_id, cnt) VALUES ($1, $2, $3)",
+                    [(ch, u, n) for (ch, u), n in warns.items()],
+                )
+                await c.executemany(
+                    "INSERT INTO seen_users (username, user_id) VALUES ($1, $2)", list(seen_users.items())
+                )
+                await c.executemany(
+                    "INSERT INTO user_names (user_id, username, name, hist) VALUES ($1, $2, $3, $4)",
+                    [(u, r["username"], r["name"], json.dumps(r["hist"], ensure_ascii=False))
+                     for u, r in known_names.items()],
+                )
+                for table in ("debts", "triggers"):  # счётчик номеров должен идти дальше максимального
+                    await c.execute(
+                        f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), m) "
+                        f"FROM (SELECT MAX(id) AS m FROM {table}) x WHERE m IS NOT NULL"
+                    )
+        return True
+    except Exception as e:
+        log.error("не удалось записать восстановленные данные в базу: %s", e)
+        return False
+
+
+async def persist_chat(chat_id: int) -> bool:
+    """После восстановления настроек одного чата: записывает только его строки."""
+    ok = await storage_save_cfg(chat_id)
+    ok = await db_exec("DELETE FROM stopwords WHERE chat_id = $1", chat_id) and ok
+    for w in stopwords.get(chat_id, []):
+        ok = await db_exec(
+            "INSERT INTO stopwords (chat_id, word) VALUES ($1, $2) ON CONFLICT DO NOTHING", chat_id, w
+        ) and ok
+    ok = await db_exec("DELETE FROM link_allow WHERE chat_id = $1", chat_id) and ok
+    for k, lb in link_allow.get(chat_id, {}).items():
+        ok = await db_exec(
+            "INSERT INTO link_allow (chat_id, user_key, label) VALUES ($1, $2, $3)", chat_id, k, lb
+        ) and ok
+    ok = await db_exec("DELETE FROM triggers WHERE chat_id = $1", chat_id) and ok
+    for i, t in triggers.items():
+        if t.get("chat_id") == chat_id:
+            ok = await db_exec(
+                "INSERT INTO triggers (id, phrase, kind, file_id, content, src_chat, src_msg, chat_id) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                i, t["phrase"], t["kind"], t.get("file_id"), t.get("text"), t.get("src_chat"), t.get("src_msg"), chat_id,
+            ) and ok
+    ok = await db_exec(
+        "SELECT setval(pg_get_serial_sequence('triggers', 'id'), m) "
+        "FROM (SELECT MAX(id) AS m FROM triggers) x WHERE m IS NOT NULL"
+    ) and ok
+    return ok
+
+
+def backup_filename(prefix: str) -> str:
+    return f"{prefix}_{datetime.now(timezone.utc).strftime('%Y-%m-%d_%H%M')}.json"
+
+
+async def send_json(bot, target, data: dict, filename: str, caption: str):
+    raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    await bot.send_document(target, document=io.BytesIO(raw), filename=filename, caption=caption)
+
+
+def backup_targets() -> list:
+    if re.fullmatch(r"-?\d+", BACKUP_CHAT_ID):
+        return [int(BACKUP_CHAT_ID)]
+    return sorted(ADMIN_IDS)
+
+
+async def send_full_backup(bot, targets: list, caption: str) -> int:
+    data, n = snapshot_full(), 0
+    for t in targets:
+        try:
+            await send_json(bot, t, data, backup_filename("backup"), caption)
+            n += 1
+        except Exception as e:
+            log.warning("не удалось отправить копию в %s (админ должен нажать Start у бота): %s", t, e)
+    return n
+
+
+async def backup_loop(bot):
+    """Раз в сутки (после BACKUP_TIME по часовому поясу DEFAULT_TZ) присылает полную копию админам бота."""
+    tz = get_tz(DEFAULT_TZ) or timezone.utc
+    now = datetime.now(tz)
+    last = now.date() if (now.hour, now.minute) >= BACKUP_HM else None  # при запуске после времени копии — ждём завтра
+    while True:
+        await asyncio.sleep(300)
+        now = datetime.now(tz)
+        if now.date() != last and (now.hour, now.minute) >= BACKUP_HM:
+            last = now.date()
+            targets = backup_targets()
+            if not targets:
+                continue
+            n = await send_full_backup(bot, targets, f"💾 Автоматическая копия данных бота ({now:%d.%m.%Y})")
+            log.info("автокопия отправлена: %d из %d", n, len(targets))
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/backup — в личке (админ бота): полная копия; в группе (админ чата): настройки этого чата, файл придёт в личку."""
+    chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+    if chat.type == ChatType.PRIVATE:
+        if not is_bot_admin(user):
+            await msg.reply_text(no_access_text(user))
+            return
+        if not await send_full_backup(context.bot, [user.id], "💾 Полная копия данных бота"):
+            await msg.reply_text("⚠️ Не удалось отправить файл.")
+        return
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP) or chat.id not in allowed_chats:
+        return
+    if not await is_admin(update, context):
+        await msg.reply_text("Команда только для админов.")
+        return
+    try:
+        await send_json(
+            context.bot, user.id, snapshot_chat(chat.id), backup_filename("chat"),
+            f"💾 Копия настроек чата «{allowed_chats[chat.id]}»",
+        )
+    except Exception as e:
+        log.warning("не удалось отправить копию настроек в личку: %s", e)
+        await msg.reply_text("⚠️ Не могу написать вам в личку: откройте бота, нажмите Start и повторите /backup.")
+        return
+    await msg.reply_text("📤 Отправил копию настроек этого чата вам в личку.")
+
+
+async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/restore — ответом на файл копии. Перед применением бот показывает, что внутри, и просит подтверждение."""
+    global restore_seq
+    chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+    private = chat.type == ChatType.PRIVATE
+    if not private:
+        if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP) or chat.id not in allowed_chats:
+            return
+        if not await is_admin(update, context):
+            await msg.reply_text("Команда только для админов.")
+            return
+    r = msg.reply_to_message
+    doc = r.document if r else None
+    if not doc:
+        await msg.reply_text(
+            "Отправьте файл копии и ответьте на него командой /restore.\n"
+            "Копию делает /backup: в личке с ботом — полную (для админов бота), в группе — настройки чата."
+        )
+        return
+    if doc.file_size and doc.file_size > 5 * 1024 * 1024:
+        await msg.reply_text("Файл слишком большой для копии.")
+        return
+    try:
+        f = await context.bot.get_file(doc.file_id)
+        raw = bytes(await f.download_as_bytearray())
+    except Exception as e:
+        await msg.reply_text(f"⚠️ Не удалось скачать файл: {e}")
+        return
+    data, err = parse_backup(raw)
+    if err:
+        await msg.reply_text(err)
+        return
+    target = None
+    if data["scope"] == "full":
+        if not (private and is_bot_admin(user)):
+            await msg.reply_text("Полную копию восстанавливает только админ бота и только в личке с ботом.")
+            return
+        summary = full_summary(data)
+        warning = "\n\n⚠️ Все текущие данные будут заменены. Перед этим бот пришлёт вам копию текущего состояния."
+    else:
+        target = int(data.get("chat_id") or 0) if private else chat.id
+        if target not in allowed_chats:
+            await msg.reply_text("Этого чата нет в списке бота. Сначала добавьте его: /addchat. "
+                                 "Чтобы перенести настройки в другой чат, отправьте /restore в самом чате.")
+            return
+        if not await can_manage(context.bot, target, user):
+            await msg.reply_text("Нет доступа к настройкам этого чата.")
+            return
+        summary = chat_summary_of(data, target)
+        warning = "\n\n⚠️ Текущие настройки, стоп-слова и разрешения на ссылки этого чата будут заменены."
+    now = time.monotonic()
+    for k in [k for k, v in restore_pending.items() if now - v["ts"] > 600]:
+        del restore_pending[k]
+    restore_seq += 1
+    restore_pending[restore_seq] = {"data": data, "scope": data["scope"], "target": target, "uid": user.id, "ts": now}
+    kb = InlineKeyboardMarkup([[btn("✅ Восстановить", f"rs:ok:{restore_seq}"), btn("✖️ Отмена", f"rs:no:{restore_seq}")]])
+    await msg.reply_text(summary + warning, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def on_restore_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    m = re.fullmatch(r"rs:(ok|no):(\d+)", q.data or "")
+    if not m:
+        await q.answer()
+        return
+    p = restore_pending.get(int(m.group(2)))
+    if not p:
+        await q.answer("Время вышло. Повторите /restore.", show_alert=True)
+        return
+    if q.from_user.id != p["uid"]:
+        await q.answer("Это не ваш запрос.", show_alert=True)
+        return
+    restore_pending.pop(int(m.group(2)), None)
+    if m.group(1) == "no":
+        await q.answer()
+        await q.edit_message_text("Восстановление отменено.")
+        return
+    bot = context.bot
+    try:
+        if p["scope"] == "full":
+            if not is_bot_admin(q.from_user):
+                await q.answer("Только админ бота.", show_alert=True)
+                return
+            await send_full_backup(bot, [q.from_user.id], "💾 Копия перед восстановлением")
+            apply_full(p["data"])
+            ok = await storage_replace_all()
+            text = "✅ Данные восстановлены из копии."
+        else:
+            target = p["target"]
+            if not await can_manage(bot, target, q.from_user):
+                await q.answer("Нет доступа к настройкам этого чата.", show_alert=True)
+                return
+            apply_chat(p["data"], target)
+            ok = await persist_chat(target)
+            text = f"✅ Настройки чата «{allowed_chats.get(target, target)}» восстановлены."
+    except Exception as e:
+        log.error("восстановление не удалось: %s", e)
+        await q.answer()
+        await q.edit_message_text(f"⚠️ Не удалось восстановить: {e}")
+        return
+    if not ok:
+        text += "\n⚠️ В базу записать не удалось: после перезапуска бота данные вернутся к прежним."
+    await q.answer()
+    await q.edit_message_text(text)
+
+
+def backup_menu(chat_id: int):
+    c = chat_id
+    text = (
+        "💾 <b>Резервная копия</b>\n\n"
+        "Файл с настройками этого чата: параметры, стоп-слова, разрешения на ссылки. "
+        "Его можно восстановить здесь же или перенести в другой чат.\n\n"
+        "Как восстановить: отправьте файл боту (или в нужный чат) и ответьте на него командой /restore.\n"
+        "Полная копия всех данных бота (чаты, топы, долги, чёрный список, триггеры) — /backup в личке, "
+        "для админов бота. Её же бот присылает раз в сутки."
+    )
+    rows = [[btn("📤 Скачать копию настроек", f"cfg:{c}:bkd")], footer(c, "more")]
+    return text, InlineKeyboardMarkup(rows)
 
 
 # ---------------------------------------------------------------- управление чатами (лс)
@@ -2846,39 +4528,148 @@ def bot_admin_private(func):
     return wrapper
 
 
+# ---------------------------------------------------------------- подключение чатов из лички
+
+async def storage_know_chat(chat_id: int, title: str):
+    """Запоминает группу, где бот состоит, чтобы её можно было подключить кнопкой в личке."""
+    known_chats[chat_id] = title
+    if pool is not None:
+        spawn(db_exec(
+            "INSERT INTO known_chats (chat_id, title) VALUES ($1, $2) "
+            "ON CONFLICT (chat_id) DO UPDATE SET title = EXCLUDED.title", chat_id, title,
+        ))
+    else:
+        save_file()
+
+
+async def storage_forget_chat(chat_id: int):
+    known_chats.pop(chat_id, None)
+    if pool is not None:
+        spawn(db_exec("DELETE FROM known_chats WHERE chat_id = $1", chat_id))
+    else:
+        save_file()
+
+
+async def remember_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Любое сообщение в группе: запоминаем чат и следим за переименованием уже подключённых."""
+    chat = update.effective_chat
+    if not chat or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    title = chat.title or str(chat.id)
+    if known_chats.get(chat.id) != title:
+        await storage_know_chat(chat.id, title)
+    if chat.id in allowed_chats and allowed_chats[chat.id] != title:
+        await storage_add_chat(chat.id, title)  # название чата изменилось — обновляем в списке
+
+
+async def bot_rights_note(bot, chat_id: int) -> str:
+    """Предупреждение, если у бота в чате нет нужных прав."""
+    try:
+        me = await bot.get_chat_member(chat_id, bot.id)
+    except Exception:
+        return ""
+    if me.status != ChatMemberStatus.ADMINISTRATOR:
+        return ("\n\n⚠️ Бот пока не админ группы. Сделайте его админом с правами: удалять сообщения, "
+                "блокировать пользователей, закреплять сообщения, иначе защита не заработает.")
+    names = {"can_delete_messages": "удаление сообщений", "can_restrict_members": "блокировка пользователей",
+             "can_pin_messages": "закрепление сообщений"}
+    missing = [n for k, n in names.items() if getattr(me, k, None) is False]
+    return ("\n\n⚠️ Не хватает прав: " + ", ".join(missing) + ".") if missing else ""
+
+
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Бота добавили в группу или убрали из неё."""
+    cm = update.my_chat_member
+    chat = cm.chat
+    if chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    status = cm.new_chat_member.status
+    if status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR):
+        title = chat.title or str(chat.id)
+        await storage_know_chat(chat.id, title)
+        # админ бота добавил бота — сразу предлагаем подключить чат
+        if chat.id not in allowed_chats and is_bot_admin(cm.from_user):
+            try:
+                await context.bot.send_message(
+                    cm.from_user.id,
+                    f"Меня добавили в чат «{title}». Подключить его к защите и играм?",
+                    reply_markup=InlineKeyboardMarkup([[btn("✅ Подключить чат", f"ac:{chat.id}")]]),
+                )
+            except Exception as e:
+                log.info("не удалось написать админу о новом чате (нужно нажать Start у бота): %s", e)
+    elif status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
+        await storage_forget_chat(chat.id)
+
+
+async def add_chat_by_id(bot, chat_id: int):
+    """Подключает чат. -> (текст ответа, получилось ли найти чат)."""
+    try:
+        target = await bot.get_chat(chat_id)
+    except Exception:
+        return "Не вижу этот чат. Бот точно добавлен в группу?", False
+    if target.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return "Это не группа.", False
+    title = target.title or str(target.id)
+    ok = await storage_add_chat(target.id, title)
+    text = f"✅ Чат «{html.escape(title)}» подключён ({target.id}).\nНастройки: /settings"
+    if not ok:
+        text += "\n⚠️ Не удалось сохранить в базу, после перезапуска чат пропадёт."
+    return text + await bot_rights_note(bot, target.id), True
+
+
+async def on_addchat_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not is_bot_admin(q.from_user):
+        await q.answer("Только для админов бота.", show_alert=True)
+        return
+    m = re.fullmatch(r"ac:(-?\d+)", q.data or "")
+    if not m:
+        await q.answer()
+        return
+    text, found = await add_chat_by_id(context.bot, int(m.group(1)))
+    if not found:
+        await q.answer(text, show_alert=True)
+        return
+    await q.answer("Готово")
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML)
+
+
 async def cmd_addchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/addchat: в личке — выбор чата кнопками (или /addchat ID, /addchat @имя); в группе — подключает эту группу."""
     chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
     if not is_bot_admin(user):
         if chat.type == ChatType.PRIVATE:
             await msg.reply_text(no_access_text(user))
         return
     if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
-        target = chat  # /addchat прямо в группе добавляет эту группу
-    elif chat.type == ChatType.PRIVATE:
-        if not context.args:
-            await msg.reply_text(
-                "Использование: /addchat -1001234567890\n"
-                "(или @юзернейм публичной группы; можно также написать /addchat прямо в группе)"
-            )
-            return
+        text, _ = await add_chat_by_id(context.bot, chat.id)
+        await msg.reply_text(text, parse_mode=ParseMode.HTML)
+        return
+    if chat.type != ChatType.PRIVATE:
+        return
+    if context.args:
         arg = context.args[0]
         ref = int(arg) if re.fullmatch(r"-?\d+", arg) else arg
         try:
-            target = await context.bot.get_chat(ref)
+            cid = (await context.bot.get_chat(ref)).id
         except Exception:
-            await msg.reply_text("Не нашёл чат. Сначала добавьте бота в группу.")
+            await msg.reply_text("Не нашёл чат. Добавьте бота в группу и повторите /addchat без аргументов.")
             return
-        if target.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
-            await msg.reply_text("Это не группа.")
-            return
-    else:
+        text, _ = await add_chat_by_id(context.bot, cid)
+        await msg.reply_text(text, parse_mode=ParseMode.HTML)
         return
-    title = target.title or str(target.id)
-    ok = await storage_add_chat(target.id, title)
-    text = f"✅ Добавлен: {title} ({target.id})"
-    if not ok:
-        text += "\n⚠️ Не удалось сохранить в базу, после перезапуска чат пропадёт."
-    await msg.reply_text(text)
+    cands = [(cid, t) for cid, t in known_chats.items() if cid not in allowed_chats]
+    if not cands:
+        await msg.reply_text(
+            "Новых групп не вижу.\n\n"
+            "1. Добавьте бота в группу (лучше сразу админом).\n"
+            "2. Напишите там любое сообщение или команду, затем снова /addchat здесь.\n\n"
+            "Или подключите по ID/имени: /addchat -1001234567890 или /addchat @имя_группы.\n"
+            "Уже подключённые чаты: /chats"
+        )
+        return
+    rows = [[btn(f"💬 {t[:40]}", f"ac:{cid}")] for cid, t in cands[:50]]
+    await msg.reply_text("Какой чат подключить?", reply_markup=InlineKeyboardMarkup(rows))
 
 
 @bot_admin_private
@@ -3173,6 +4964,8 @@ async def main():
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("games", cmd_games))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("restore", cmd_restore))
     app.add_handler(CommandHandler("bingo", cmd_bingo))
     app.add_handler(CommandHandler("close", cmd_close))
     app.add_handler(CommandHandler("random", cmd_random))
@@ -3209,6 +5002,8 @@ async def main():
     app.add_handler(CommandHandler("words", cmd_words))
     app.add_handler(CommandHandler("protect", cmd_protect))
     app.add_handler(CommandHandler("who", cmd_who))
+    app.add_handler(CommandHandler("rules", cmd_rules))
+    app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("tag", cmd_tag))
     app.add_handler(CommandHandler("untag", cmd_untag))
@@ -3221,7 +5016,15 @@ async def main():
     app.add_handler(CallbackQueryHandler(on_game_choice, pattern="^game:"))
     app.add_handler(CallbackQueryHandler(on_trigger_choice, pattern="^tg:"))
     app.add_handler(CallbackQueryHandler(on_cfg, pattern="^cfg:"))
+    app.add_handler(CallbackQueryHandler(on_captcha, pattern="^cap:"))
+    app.add_handler(CallbackQueryHandler(on_join_decision, pattern="^jr:"))
+    app.add_handler(CallbackQueryHandler(on_restore_choice, pattern="^rs:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_private_text))
+    app.add_handler(MessageHandler(
+        (filters.PHOTO | filters.ANIMATION | filters.VIDEO | filters.Document.ALL | filters.Sticker.ALL)
+        & filters.ChatType.PRIVATE,
+        on_private_media,
+    ))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS, on_group_text)
     )
@@ -3235,8 +5038,19 @@ async def main():
         group=1,
     )
 
-    # защитник: проверка флуда, стоп-слов и ссылок — раньше игр и триггеров
+    # вход и выход участников: приветствие, капча, бот-страж
+    app.add_handler(
+        MessageHandler(
+            filters.StatusUpdate.NEW_CHAT_MEMBERS | filters.StatusUpdate.LEFT_CHAT_MEMBER, on_members
+        ),
+        group=-2,
+    )
+    app.add_handler(ChatJoinRequestHandler(on_join_request))
+    # защитник: проверка сообщений — раньше игр и триггеров
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, remember_chat), group=-2)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, on_moderation), group=-1)
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(CallbackQueryHandler(on_addchat_choice, pattern="^ac:"))
 
     # веб-сервер поднимаем первым, чтобы Render сразу увидел открытый порт
     web_app = web.Application()
@@ -3253,12 +5067,17 @@ async def main():
         await app.updater.start_polling(drop_pending_updates=True)
         ping_task = asyncio.create_task(self_ping())
         night_task = asyncio.create_task(night_loop(app.bot))
+        rm_task = asyncio.create_task(rm_loop(app.bot))
+        backup_task = asyncio.create_task(backup_loop(app.bot)) if AUTO_BACKUP else None
         log.info("Бот запущен")
         try:
             await asyncio.Event().wait()
         finally:
             ping_task.cancel()
             night_task.cancel()
+            rm_task.cancel()
+            if backup_task:
+                backup_task.cancel()
             await app.updater.stop()
             await app.stop()
             await runner.cleanup()
