@@ -153,11 +153,26 @@ class _Transaction:
         self.connection = connection
 
     async def __aenter__(self):
-        await self.connection.execute("BEGIN")
+        await self.connection._lock.acquire()
+        self.connection._tx_owner = asyncio.current_task()
+        try:
+            await self.connection._run(self.connection._execute_sync, "BEGIN", ())
+        except Exception:
+            self.connection._tx_owner = None
+            self.connection._lock.release()
+            raise
         return self.connection
 
     async def __aexit__(self, exc_type, exc, tb):
-        await self.connection.execute("COMMIT" if exc_type is None else "ROLLBACK")
+        try:
+            await self.connection._run(
+                self.connection._execute_sync,
+                "COMMIT" if exc_type is None else "ROLLBACK",
+                (),
+            )
+        finally:
+            self.connection._tx_owner = None
+            self.connection._lock.release()
         return False
 
 
@@ -167,6 +182,7 @@ class LibSQLConnection:
         self.raw = raw
         self._lock = asyncio.Lock()
         self._in_transaction = False
+        self._tx_owner = None
 
     @staticmethod
     def _sql(query: str) -> str:
@@ -175,6 +191,9 @@ class LibSQLConnection:
 
     async def _run(self, func, *args):
         # Соединение общее для обработчиков; сериализуем обращения к нему.
+        # Владелец транзакции уже держит lock и может выполнять запросы внутри неё.
+        if self._tx_owner is asyncio.current_task():
+            return await asyncio.to_thread(func, *args)
         async with self._lock:
             return await asyncio.to_thread(func, *args)
 
@@ -210,9 +229,16 @@ class LibSQLConnection:
         params = tuple(args) if args else ()
         return await self._run(self._execute_sync, self._sql(query), params)
 
+    def _fetch_sync(self, sql, params):
+        cursor = self.raw.execute(sql, params)
+        rows = self._cursor_rows(cursor)
+        if not self._in_transaction:
+            self.raw.commit()
+        return rows
+
     async def fetch(self, query: str, *args):
-        cursor = await self.execute(query, *args)
-        return await self._run(self._cursor_rows, cursor)
+        params = tuple(args) if args else ()
+        return await self._run(self._fetch_sync, self._sql(query), params)
 
     async def fetchrow(self, query: str, *args):
         rows = await self.fetch(query, *args)
@@ -309,6 +335,68 @@ async def _ensure_trigger_schema(c):
     await c.execute("CREATE UNIQUE INDEX IF NOT EXISTS triggers_chat_phrase ON triggers (chat_id, phrase)")
 
 
+
+def load_file():
+    try:
+        with open(DATA_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        allowed_chats.update({int(k): v for k, v in d.get("chats", {}).items()})
+        perm_tops.update(d.get("tops", {}))
+        for k, v in d.get("top_uids", {}).items():
+            perm_top_uids[int(k)] = v
+        debts.update({int(k): v for k, v in d.get("debts", {}).items()})
+        blacklist.update(d.get("black", {}))
+        for k, v in d.get("triggers", {}).items():
+            triggers[int(k)] = make_trigger(
+                v["phrase"], v["kind"], v.get("file_id"), v.get("text"), v.get("src_chat"), v.get("src_msg"),
+                v.get("chat_id"),
+            )
+        for c, m in d.get("link_allow", {}).items():
+            link_allow[int(c)] = dict(m)
+        for c, w in d.get("stopwords", {}).items():
+            stopwords[int(c)] = list(w)
+        for c, st in d.get("chat_settings", {}).items():
+            chat_settings[int(c)] = dict(st)
+        for k, n in d.get("warns", {}).items():
+            c, u = k.split(":")
+            warns[(int(c), int(u))] = n
+        for k, v in d.get("names", {}).items():
+            known_names[int(k)] = v
+        for k, v in d.get("known_chats", {}).items():
+            known_chats[int(k)] = v
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("не удалось прочитать %s: %s", DATA_FILE, e)
+
+
+def save_file():
+    try:
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "chats": {str(k): v for k, v in allowed_chats.items()},
+                    "tops": perm_tops,
+                    "top_uids": {str(k): v for k, v in perm_top_uids.items()},
+                    "debts": {str(k): v for k, v in debts.items()},
+                    "black": blacklist,
+                    "triggers": {
+                        str(k): dict(t) for k, t in triggers.items()
+                    },
+                    "link_allow": {str(c): m for c, m in link_allow.items()},
+                    "stopwords": {str(c): w for c, w in stopwords.items()},
+                    "chat_settings": {str(c): st for c, st in chat_settings.items()},
+                    "warns": {f"{c}:{u}": n for (c, u), n in warns.items()},
+                    "names": {str(k): v for k, v in known_names.items()},
+                    "known_chats": {str(k): v for k, v in known_chats.items()},
+                },
+                f,
+                ensure_ascii=False,
+            )
+    except Exception as e:
+        log.warning("не удалось сохранить %s: %s", DATA_FILE, e)
+
+
 async def init_storage():
     global pool
     if DATABASE_URL:
@@ -379,19 +467,29 @@ async def init_storage():
     await migrate_legacy_triggers()
 
 
+last_db_error = ""  # текст последней ошибки базы: его показываем админу вместе с «не удалось сохранить»
+
+
+def db_fail_text(prefix: str = "Не удалось сохранить в базу") -> str:
+    return prefix + (f": {last_db_error[:140]}" if last_db_error else ".")
+
+
 async def db_exec(query: str, *args) -> bool:
-    """Выполнить запись в Turso с одним повтором при временной сетевой ошибке."""
+    """Выполнить запись в базу (с повторами при временной недоступности Turso)."""
+    global last_db_error
     if pool is None:
         save_file()
         return True
-    for _ in range(2):
+    for _ in range(3):
         try:
             await pool.execute(query, *args)
             return True
         except (OSError, TimeoutError, ConnectionError) as e:
+            last_db_error = f"{type(e).__name__}: {e}"
             log.warning("база недоступна, повтор: %s", e)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.0)
         except Exception as e:
+            last_db_error = f"{type(e).__name__}: {e}"
             log.error("ошибка записи в базу: %s", e)
             return False
     return False
@@ -433,14 +531,17 @@ async def storage_del_top(key: str) -> bool:
 
 
 async def db_fetchrow(query: str, *args):
-    """Запись с возвратом строки (INSERT ... RETURNING), с одним повтором. None — не вышло."""
-    for _ in range(2):
+    """Запись с возвратом строки (INSERT ... RETURNING), с повторами. None — не вышло."""
+    global last_db_error
+    for _ in range(3):
         try:
             return await pool.fetchrow(query, *args)
         except (OSError, TimeoutError, ConnectionError) as e:
+            last_db_error = f"{type(e).__name__}: {e}"
             log.warning("база недоступна, повтор: %s", e)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.0)
         except Exception as e:
+            last_db_error = f"{type(e).__name__}: {e}"
             log.error("ошибка записи в базу: %s", e)
             return None
     return None
@@ -528,7 +629,10 @@ async def storage_set_trigger(phrase: str, kind: str, file_id, text, src_chat=No
     else:
         row = await db_fetchrow(
             "INSERT INTO triggers (phrase, kind, file_id, content, src_chat, src_msg, chat_id) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) "
+            "ON CONFLICT (chat_id, phrase) DO UPDATE SET kind = EXCLUDED.kind, file_id = EXCLUDED.file_id, "
+            "content = EXCLUDED.content, src_chat = EXCLUDED.src_chat, src_msg = EXCLUDED.src_msg "
+            "RETURNING id",
             phrase,
             kind,
             file_id,
@@ -562,7 +666,12 @@ async def migrate_legacy_triggers():
 
 
 async def storage_del_trigger(trigger_id: int) -> bool:
-    triggers.pop(trigger_id, None)
+    t = triggers.pop(trigger_id, None)
+    if t is not None and t.get("chat_id") is not None:
+        return await db_exec(
+            "DELETE FROM triggers WHERE id = $1 OR (chat_id = $2 AND phrase = $3)",
+            trigger_id, t["chat_id"], t["phrase"],
+        )
     return await db_exec("DELETE FROM triggers WHERE id = $1", trigger_id)
 
 
@@ -1294,6 +1403,46 @@ async def cmd_stopgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+@admin_only
+async def cmd_delplayer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/delplayer @юзер (или номер из списка, или ответом на сообщение) — убрать человека из списка текущей игры."""
+    msg, chat_id = update.effective_message, update.effective_chat.id
+    game = games.get(chat_id)
+    if not game:
+        await msg.reply_text("Сейчас нет игры.")
+        return
+    players = game["players"]
+    arg = context.args[0] if context.args else ""
+    if is_num(arg) and 1 <= int(arg) <= len(players):  # номер строки из списка
+        keys = [list(players)[int(arg) - 1]]
+        uid = key_uid(players[keys[0]].get("owner", keys[0]))
+    else:
+        t, _ = target_and_rest(update, context)
+        if not t:
+            await msg.reply_text(
+                "Использование: /delplayer @юзер, /delplayer номер (из списка) или ответом на сообщение игрока.\n"
+                "Убирает человека из списка текущей игры. Чтобы запретить ему записываться, добавьте его в чёрный список (/ablack)."
+            )
+            return
+        key, _label, uid = t
+        uid = uid or key_uid(key)
+        keys = [
+            k for k, pl in players.items()
+            if pl.get("owner", k) == key or (uid and key_uid(pl.get("owner", k)) == uid)
+        ]
+    if not keys:
+        await msg.reply_text("Этого человека нет в списке игры.")
+        return
+    label = players[keys[0]]["label"]
+    for k in keys:
+        del players[k]
+    if uid:
+        pending.discard((chat_id, uid))
+    await refresh(context.bot, chat_id, game)
+    more = f" ({len(keys)} записи)" if len(keys) > 1 else ""
+    await msg.reply_text(f"🗑 {label} убран из списка игры{more}. Участников: {len(players)}.", parse_mode=ParseMode.HTML)
+
+
 # ---------------------------------------------------------------- топы
 
 @admin_only
@@ -1404,7 +1553,7 @@ async def cmd_adolg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     key, label, uid = t
     new_id = await storage_add_debt(key, label, title, uid)
     if new_id is None:
-        await msg.reply_text("⚠️ Не удалось сохранить в базу, попробуйте ещё раз.")
+        await msg.reply_text("⚠️ " + db_fail_text() + "\nПопробуйте ещё раз.")
         return
     await msg.reply_text(
         f"💸 Долг №{new_id}: {label} — {html.escape(title)}", parse_mode=ParseMode.HTML
@@ -1642,7 +1791,7 @@ async def cmd_atrigger(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # текст прямо в команде, выбирать нечего: это сообщение от лица бота
         tid = await storage_set_trigger(phrase, "text", None, html.escape(inline), chat_id=target)
         if tid is None:
-            await msg.reply_text("⚠️ Не удалось сохранить в базу, попробуйте ещё раз.")
+            await msg.reply_text("⚠️ " + db_fail_text() + "\nПопробуйте ещё раз.")
             return
         await msg.reply_text(trigger_saved_text(tid), parse_mode=ParseMode.HTML)
         return
@@ -1694,7 +1843,7 @@ async def on_trigger_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kind, file_id, text = p["content"]
             tid = await storage_set_trigger(p["phrase"], kind, file_id, text, chat_id=cid)
             if tid is None:
-                await q.answer("Не удалось сохранить в базу, попробуйте ещё раз.", show_alert=True)
+                await q.answer(db_fail_text() + " Попробуйте ещё раз.", show_alert=True)
                 return
             pending_triggers.pop(token, None)
             await q.answer("Готово")
@@ -1718,7 +1867,7 @@ async def on_trigger_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         src_chat, src_msg = p["src_chat"], p["src_msg"]
     tid = await storage_set_trigger(p["phrase"], kind, file_id, text, src_chat, src_msg, p["chat_id"])
     if tid is None:
-        await q.answer("Не удалось сохранить в базу, попробуйте ещё раз.", show_alert=True)
+        await q.answer(db_fail_text() + " Попробуйте ещё раз.", show_alert=True)
         return
     pending_triggers.pop(token, None)
     await q.answer("Готово")
@@ -2897,6 +3046,7 @@ def commands_menu(chat_id: int):
         "🏷 /tag, /untag, /admintag, /unadmintag\n"
         "🔎 /who @юзер — кто это: ID и прошлые ники\n"
         "💾 /backup — копия настроек чата (придёт в личку), /restore — восстановить (ответом на файл)\n"
+        "🗑 /delplayer @юзер или номер — убрать человека из списка игры\n"
         "📜 /rules — правила чата (для всех), 🆘 /report — позвать админов (если включено)\n"
         "⚙️ /settings — это меню\n\n"
         "@юзер работает, если бот уже видел сообщения человека; иначе ответьте командой на его сообщение или укажите ID."
@@ -4288,56 +4438,56 @@ def apply_chat(d: dict, chat_id: int):
 
 
 async def storage_replace_all() -> bool:
-    """После полного восстановления атомарно перезаписывает таблицы данными из памяти."""
+    """После полного восстановления: перезаписывает все таблицы данными из памяти (одной транзакцией)."""
     if pool is None:
         save_file()
         return True
     try:
         async with pool.acquire() as c:
-            async with c.transaction() as tx:
+            async with c.transaction():
                 for t in ("chats", "tops", "debts", "blacklist", "triggers", "link_allow", "stopwords",
                           "chat_cfg", "warns", "seen_users", "user_names"):
-                    await tx.execute(f"DELETE FROM {t}")
-                await tx.executemany("INSERT INTO chats (chat_id, title) VALUES ($1, $2)", list(allowed_chats.items()))
+                    await c.execute(f"DELETE FROM {t}")
+                await c.executemany("INSERT INTO chats (chat_id, title) VALUES ($1, $2)", list(allowed_chats.items()))
                 top_uid = {k: u for u, k in perm_top_uids.items()}
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO tops (user_key, label, user_id) VALUES ($1, $2, $3)",
                     [(k, v, top_uid.get(k)) for k, v in perm_tops.items()],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO debts (id, user_key, label, title, user_id) VALUES ($1, $2, $3, $4, $5)",
                     [(i, d["key"], d["label"], d["title"], d.get("uid")) for i, d in debts.items()],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO blacklist (user_key, label, reason, user_id) VALUES ($1, $2, $3, $4)",
                     [(k, e["label"], e.get("reason", ""), e.get("uid")) for k, e in blacklist.items()],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO triggers (id, phrase, kind, file_id, content, src_chat, src_msg, chat_id) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     [(i, t["phrase"], t["kind"], t.get("file_id"), t.get("text"), t.get("src_chat"), t.get("src_msg"),
                       t.get("chat_id")) for i, t in triggers.items()],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO link_allow (chat_id, user_key, label) VALUES ($1, $2, $3)",
                     [(ch, k, lb) for ch, m in link_allow.items() for k, lb in m.items()],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO stopwords (chat_id, word) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                     [(ch, w) for ch, ws in stopwords.items() for w in ws],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO chat_cfg (chat_id, data) VALUES ($1, $2)",
                     [(ch, json.dumps(st, ensure_ascii=False)) for ch, st in chat_settings.items()],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO warns (chat_id, user_id, cnt) VALUES ($1, $2, $3)",
                     [(ch, u, n) for (ch, u), n in warns.items()],
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO seen_users (username, user_id) VALUES ($1, $2)", list(seen_users.items())
                 )
-                await tx.executemany(
+                await c.executemany(
                     "INSERT INTO user_names (user_id, username, name, hist) VALUES ($1, $2, $3, $4)",
                     [(u, r["username"], r["name"], json.dumps(r["hist"], ensure_ascii=False))
                      for u, r in known_names.items()],
@@ -5021,6 +5171,7 @@ async def main():
     app.add_handler(CommandHandler("line", cmd_line))
     app.add_handler(CommandHandler("check", cmd_check))
     app.add_handler(CommandHandler("stopgame", cmd_stopgame))
+    app.add_handler(CommandHandler(["delplayer", "out"], cmd_delplayer))
     app.add_handler(CommandHandler("vtop", cmd_vtop))
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("untop", cmd_untop))
