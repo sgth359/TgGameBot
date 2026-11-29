@@ -141,6 +141,10 @@ games: dict[int, dict] = {}
 # (chat_id, user_id): человек нажал «Записаться» и сейчас должен прислать числа в чат
 pending: set[tuple[int, int]] = set()
 
+# --- подкрутка (только админы бота): chat_id -> deque чисел
+rig_roulette: dict[int, deque] = {}   # числа для рулетки, по одному на /random
+rig_bingo: dict[int, deque] = {}      # числа для бинго, «вплавляются» в строки /line
+
 
 # ---------------------------------------------------------------- хранилище (Turso / LibSQL)
 
@@ -1315,7 +1319,22 @@ async def cmd_random(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Сначала закройте список: /close")
         return
     players = list(game["players"].values())
-    n = random.randint(1, len(players))
+    total = len(players)
+
+    chat_id = update.effective_chat.id
+    queue = rig_roulette.get(chat_id)
+    n = None
+    if queue:
+        # гарантированное число: берём первое из очереди, если оно укладывается в число игроков
+        candidate = queue[0]
+        if 1 <= candidate <= total:
+            n = queue.popleft()
+            if not queue:
+                rig_roulette.pop(chat_id, None)
+        # если candidate > total — оставляем в очереди, ждём /random с большим числом игроков
+    if n is None:
+        n = random.randint(1, total)
+
     await update.effective_message.reply_text(
         f"🎲 Выпало число <b>{n}</b>",
         parse_mode=ParseMode.HTML,
@@ -1338,10 +1357,28 @@ async def cmd_line(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.effective_message.reply_text("Использование: /line n, где n от 1 до 5")
             return
         rows_count = int(a)
+
+    chat_id = update.effective_chat.id
+    queue = rig_bingo.get(chat_id)
+
+    def build_row() -> list[int]:
+        """Одна строка из 5 чисел: сначала из очереди подкрутки (до 5), остаток — рандом без дублей в строке."""
+        guaranteed: list[int] = []
+        if queue:
+            while queue and len(guaranteed) < BINGO_COUNT:
+                guaranteed.append(queue.popleft())
+            if not queue:
+                rig_bingo.pop(chat_id, None)
+        slots_left = BINGO_COUNT - len(guaranteed)
+        pool = [x for x in range(BINGO_MIN, BINGO_MAX + 1) if x not in guaranteed]
+        extra = random.sample(pool, slots_left) if slots_left else []
+        row = guaranteed + extra
+        random.shuffle(row)  # порядок в строке тоже случайный
+        return row
+
     lines = []
     for i in range(rows_count):
-        # полный рандом: каждая строка выбирается независимо от прошлых, числа могут повторяться
-        row = random.sample(range(BINGO_MIN, BINGO_MAX + 1), BINGO_COUNT)
+        row = build_row()
         game["drawn"].extend(row)
         game["drawn_set"].update(row)
         lines.append(f"{i + 1}) " + "  ".join(f"{x}" for x in row))
@@ -1388,6 +1425,8 @@ async def cmd_stopgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not game:
         await update.effective_message.reply_text("Нет активной игры.")
         return
+    rig_roulette.pop(chat_id, None)  # сброс подкрутки вместе с игрой
+    rig_bingo.pop(chat_id, None)
     pending.difference_update({p for p in pending if p[0] == chat_id})
     try:
         await context.bot.edit_message_reply_markup(chat_id, game["msg_id"], reply_markup=None)
@@ -1402,6 +1441,112 @@ async def cmd_stopgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🛑 Игра завершена. Бот не реагирует на сообщения, пока не запущена новая игра."
     )
 
+# ---------------------------------------------------------------- подкрутка (только админы бота)
+
+RIG_HINT = (
+    "Команды подкрутки (только админы бота):\n"
+    "• /nran N — следующее число в рулетке будет N\n"
+    "• /nbn N1 N2 ... — эти числа «вплавляются» в следующие строки /line\n"
+    "• /clearrig — очистить очереди\n"
+    "В личке первым аргументом укажите ID чата, например: /nran -1001234567890 42"
+)
+
+
+async def _rig_target_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """В каком чате применяем подкрутку: в группе — этот чат, в личке — chat_id из аргумента.
+    -> (chat_id, ошибка_текст или None)."""
+    chat = update.effective_chat
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        if chat.id not in allowed_chats:
+            return None, "Этот чат не в списке разрешённых."
+        return chat.id, None
+    # личка: нужен chat_id явно
+    args = list(context.args or [])
+    if args and re.fullmatch(r"-?\d+", args[0]):
+        cid = int(args[0])
+        if cid not in allowed_chats:
+            return None, f"Чат {cid} не в списке разрешённых."
+        context.args = args[1:]  # остаток — числа
+        return cid, None
+    return None, (
+        "В личке укажите ID чата первым аргументом, например:\n"
+        "/nran -1001234567890 42\n"
+        "/nbn -1001234567890 5 17 42\n\n"
+        "ID чата виден в его настройках (или через любого другого бота-админа)."
+    )
+
+
+async def cmd_nran(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/nran N — гарантировать число N в следующем /random."""
+    msg, user = update.effective_message, update.effective_user
+    if not is_bot_admin(user):
+        if update.effective_chat.type == ChatType.PRIVATE:
+            await msg.reply_text(no_access_text(user))
+        else:
+            await msg.reply_text("Эта команда только для админов бота.")
+        return
+    chat_id, err = await _rig_target_chat(update, context)
+    if err:
+        await msg.reply_text(err)
+        return
+    if not context.args or not is_num(context.args[0]):
+        await msg.reply_text("Использование: /nran N (N — число, которое выпадет в следующем /random)")
+        return
+    n = int(context.args[0])
+    rig_roulette.setdefault(chat_id, deque()).append(n)
+    await msg.reply_text(
+        f"✅ В чате {chat_id}: следующее число в рулетке будет {n} "
+        f"(если в /random будет не меньше {n} игроков)."
+    )
+
+
+async def cmd_nbn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/nbn N1 N2 ... — гарантировать эти числа в следующих строках /line."""
+    msg, user = update.effective_message, update.effective_user
+    if not is_bot_admin(user):
+        if update.effective_chat.type == ChatType.PRIVATE:
+            await msg.reply_text(no_access_text(user))
+        else:
+            await msg.reply_text("Эта команда только для админов бота.")
+        return
+    chat_id, err = await _rig_target_chat(update, context)
+    if err:
+        await msg.reply_text(err)
+        return
+    if not context.args or not all(is_num(a) for a in context.args):
+        await msg.reply_text("Использование: /nbn N1 N2 N3 ... (числа от 1 до 100)")
+        return
+    nums = [int(a) for a in context.args]
+    if any(not BINGO_MIN <= n <= BINGO_MAX for n in nums):
+        await msg.reply_text(f"Все числа должны быть от {BINGO_MIN} до {BINGO_MAX}.")
+        return
+    q = rig_bingo.setdefault(chat_id, deque())
+    for n in nums:
+        q.append(n)
+    await msg.reply_text(
+        f"✅ В чате {chat_id} в очередь бинго добавлено {len(nums)}: "
+        f"{' '.join(map(str, nums))}. Всего в очереди: {len(q)}.\n"
+        "Они «вплавляются» в случайные позиции следующих строк /line. "
+        "Если в следующий /line помещаются не все — остаток перейдёт на следующие вызовы."
+    )
+
+
+async def cmd_clearrig(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/clearrig [chat_id] — очистить очереди подкрутки."""
+    msg, user = update.effective_message, update.effective_user
+    if not is_bot_admin(user):
+        if update.effective_chat.type == ChatType.PRIVATE:
+            await msg.reply_text(no_access_text(user))
+        else:
+            await msg.reply_text("Эта команда только для админов бота.")
+        return
+    chat_id, err = await _rig_target_chat(update, context)
+    if err:
+        await msg.reply_text(err)
+        return
+    rig_roulette.pop(chat_id, None)
+    rig_bingo.pop(chat_id, None)
+    await msg.reply_text(f"🧹 Очереди подкрутки для чата {chat_id} очищены.")
 
 @admin_only
 async def cmd_delplayer(update: Update, context: ContextTypes.DEFAULT_TYPE):
